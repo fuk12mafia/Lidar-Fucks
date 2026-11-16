@@ -89,6 +89,7 @@ const terrainFlyoverRotation = document.querySelector('#terrain-flyover-rotation
 const terrainFlyoverRotationValue = document.querySelector('#terrain-flyover-rotation-value');
 const terrainFlyoverOrbit = document.querySelector('#terrain-flyover-orbit');
 const terrainFlyoverDownload = document.querySelector('#terrain-flyover-download');
+const terrainFlyoverCsv = document.querySelector('#terrain-flyover-csv');
 const swipeToggle = document.querySelector('#swipe-toggle');
 const imageryDateLabel = document.querySelector('#imagery-date-label');
 const imageryDate = document.querySelector('#imagery-date');
@@ -967,6 +968,7 @@ if (typeof L === 'undefined') {
     terrainFlyoverMeta.textContent = '';
     terrainFlyoverOrbit.disabled = true;
     terrainFlyoverDownload.disabled = true;
+    terrainFlyoverCsv.disabled = true;
     terrainFlyoverPanel.hidden = !isFindingTerrainFlyover;
   }
   function deactivateTerrainFlyover() {
@@ -1094,6 +1096,8 @@ if (typeof L === 'undefined') {
     const requestId = ++terrainFlyoverRequestId;
     stopTerrainFlyoverOrbit();
     terrainFlyoverOrbit.disabled = true;
+    terrainFlyoverDownload.disabled = true;
+    terrainFlyoverCsv.disabled = true;
     if (terrainFlyoverMarker) map.removeLayer(terrainFlyoverMarker);
     terrainFlyoverMarker = undefined;
     lastTerrainFlyover = undefined;
@@ -1180,6 +1184,7 @@ if (typeof L === 'undefined') {
       terrainFlyoverCanvas.setAttribute('aria-label', `Isometric model of South Carolina terrain near ${latitude.toFixed(4)} degrees north, ${Math.abs(longitude).toFixed(4)} degrees west. Elevation ranges from ${Math.round(minimum * 3.28084)} to ${Math.round(maximum * 3.28084)} feet; vertical relief exaggerated ${verticalExaggeration.toFixed(1)} times.`);
       terrainFlyoverOrbit.disabled = false;
       terrainFlyoverDownload.disabled = false;
+      terrainFlyoverCsv.disabled = false;
       terrainFlyoverMarker = L.circleMarker([latitude, longitude], {
         pane: 'terrainFlyoverPane',
         radius: 7,
@@ -1196,6 +1201,44 @@ if (typeof L === 'undefined') {
       terrainFlyoverMeta.textContent = `${latitude.toFixed(5)}° N, ${Math.abs(longitude).toFixed(5)}° W`;
     }
   }
+  terrainFlyoverCsv.addEventListener('click', () => {
+    if (!lastTerrainFlyover) return;
+    const { elevations, gridSize, latitude, longitude, cellSpacingMeters } = lastTerrainFlyover;
+    const latitudeSpacing = cellSpacingMeters / 111320;
+    const longitudeSpacing = latitudeSpacing / Math.cos(latitude * Math.PI / 180);
+    const rows = [
+      'grid_row,grid_column,latitude,longitude,elevation_m,elevation_ft,sample_status'
+    ];
+    for (let row = 0; row < gridSize; row += 1) {
+      for (let column = 0; column < gridSize; column += 1) {
+        const sampleLatitude = latitude + (row - (gridSize - 1) / 2) * latitudeSpacing;
+        const sampleLongitude = longitude + (column - (gridSize - 1) / 2) * longitudeSpacing;
+        const elevation = elevations[row * gridSize + column];
+        const insideState = isInsideSouthCarolina(sampleLatitude, sampleLongitude);
+        const status = !insideState ? 'outside_state' : elevation === undefined ? 'no_data' : 'sampled';
+        rows.push([
+          row + 1,
+          column + 1,
+          sampleLatitude.toFixed(7),
+          sampleLongitude.toFixed(7),
+          elevation === undefined ? '' : elevation.toFixed(3),
+          elevation === undefined ? '' : (elevation * 3.28084).toFixed(2),
+          status
+        ].join(','));
+      }
+    }
+    const blob = new Blob([rows.join('\r\n')], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `south-carolina-terrain-${latitude.toFixed(5)}N-${Math.abs(longitude).toFixed(5)}W-elevation-grid.csv`;
+    link.style.display = 'none';
+    document.body.append(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    terrainFlyoverResult.textContent = 'USGS terrain elevation grid CSV downloaded.';
+  });
   terrainFlyoverDownload.addEventListener('click', () => {
     if (!lastTerrainFlyover) return;
     const { latitude, longitude, minimum, maximum, verticalExaggeration } = lastTerrainFlyover;

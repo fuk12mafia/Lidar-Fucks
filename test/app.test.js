@@ -1,0 +1,155 @@
+import test, { after, before } from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { createApp } from '../src/app.js';
+import { hashPassword, hashSessionToken } from '../src/domain.js';
+
+let server;
+let baseUrl;
+let queryCount;
+
+before(async () => {
+  queryCount = 0;
+  const pool = {
+    async query(sql) {
+      queryCount += 1;
+      if (sql.includes('FROM tow_events t')) {
+        return {
+          rows: [{
+            license_plate: 'SECRET-PLATE',
+            vin: 'SECRET-VIN',
+            address: 'Private street address',
+            make: 'Toyota',
+            model: 'Camry',
+            vehicle_color: 'Silver',
+            county_name: 'Richland',
+            registration_state: 'SC',
+            tow_date: '2026-12-01',
+            release_status: 'awaiting_payment',
+            tracking_number: 'WTF-0123456789AB',
+            company_name: 'Approved Towing',
+            company_phone: '803-555-0100',
+            facility_city: 'Columbia',
+            facility_state: 'SC',
+            facility_phone: '803-555-0101',
+          }],
+        };
+      }
+      return { rows: [] };
+    },
+  };
+  server = createServer(createApp({ pool, sessionSecret: 's'.repeat(32) }));
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  baseUrl = `http://127.0.0.1:${server.address().port}`;
+});
+
+after(async () => {
+  await new Promise((resolve) => server.close(resolve));
+});
+
+test('public search results omit plates, VINs, and exact storage addresses', async () => {
+  const response = await fetch(`${baseUrl}/api/search`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ licensePlate: 'ABC123', registrationState: 'SC' }),
+  });
+  assert.equal(response.status, 200);
+  const responseBody = await response.text();
+  assert.match(responseBody, /Approved Towing/);
+  assert.match(responseBody, /Columbia, SC/);
+  assert.doesNotMatch(responseBody, /SECRET-PLATE|SECRET-VIN|Private street address/);
+});
+
+test('public searches require a sufficiently specific identifier', async () => {
+  const previousQueryCount = queryCount;
+  const response = await fetch(`${baseUrl}/api/search`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ make: 'Toyota' }),
+  });
+  assert.equal(response.status, 400);
+  assert.equal(queryCount, previousQueryCount);
+});
+
+test('rejects cross-origin state-changing requests', async () => {
+  const response = await fetch(`${baseUrl}/api/auth/logout`, {
+    method: 'POST',
+    headers: { origin: 'https://attacker.example', 'content-type': 'application/json' },
+  });
+  assert.equal(response.status, 403);
+});
+
+test('keeps company inventory behind authentication', async () => {
+  const response = await fetch(`${baseUrl}/api/company/inventory`);
+  assert.equal(response.status, 401);
+});
+
+test('serves the installable PWA shell', async () => {
+  const [page, manifest, worker] = await Promise.all([
+    fetch(`${baseUrl}/`),
+    fetch(`${baseUrl}/manifest.webmanifest`),
+    fetch(`${baseUrl}/sw.js`),
+  ]);
+  assert.equal(page.status, 200);
+  assert.match(await page.text(), /WTF TOWED/);
+  assert.equal(manifest.status, 200);
+  assert.equal(worker.status, 200);
+  assert.match(await manifest.text(), /"display": "standalone"/);
+});
+
+test('login creates an opaque session and inventory reads stay company-scoped', async () => {
+  const sessionSecret = 'p'.repeat(32);
+  const companyId = 'c1100000-0000-4000-8000-000000000001';
+  const userId = 'd1100000-0000-4000-8000-000000000001';
+  const passwordHash = await hashPassword('correct horse battery staple');
+  let savedSessionHash;
+  let inventoryCompanyId;
+  const pool = {
+    async query(sql, values = []) {
+      if (sql.includes('SELECT u.id, u.password_hash FROM users')) {
+        return { rows: values[0] === 'owner@example.com' ? [{ id: userId, password_hash: passwordHash }] : [] };
+      }
+      if (sql.includes('INSERT INTO auth_sessions')) {
+        savedSessionHash = values[0];
+        return { rows: [] };
+      }
+      if (sql.includes('FROM auth_sessions s')) {
+        return savedSessionHash === values[0] ? {
+          rows: [{
+            id: userId, company_id: companyId, email: 'owner@example.com', full_name: 'Owner',
+            role: 'company_owner', active: true, company_status: 'approved', company_name: 'Operator',
+          }],
+        } : { rows: [] };
+      }
+      if (sql.includes('FROM tow_events t JOIN storage_facilities')) {
+        inventoryCompanyId = values[0];
+        return { rows: [] };
+      }
+      throw new Error(`Unexpected SQL in auth test: ${sql}`);
+    },
+  };
+  const authServer = createServer(createApp({ pool, sessionSecret }));
+  await new Promise((resolve) => authServer.listen(0, '127.0.0.1', resolve));
+  const authUrl = `http://127.0.0.1:${authServer.address().port}`;
+  try {
+    const login = await fetch(`${authUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'OWNER@example.com', password: 'correct horse battery staple' }),
+    });
+    assert.equal(login.status, 200);
+    const cookie = login.headers.get('set-cookie').split(';')[0];
+    const sessionToken = cookie.split('=')[1];
+    assert.notEqual(savedSessionHash, sessionToken);
+    assert.equal(savedSessionHash, hashSessionToken(sessionToken, sessionSecret));
+
+    const inventory = await fetch(`${authUrl}/api/company/inventory`, { headers: { cookie } });
+    assert.equal(inventory.status, 200);
+    assert.equal(inventoryCompanyId, companyId);
+
+    const administratorEndpoint = await fetch(`${authUrl}/api/admin/companies`, { headers: { cookie } });
+    assert.equal(administratorEndpoint.status, 403);
+  } finally {
+    await new Promise((resolve) => authServer.close(resolve));
+  }
+});

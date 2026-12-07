@@ -1,0 +1,690 @@
+import express from 'express';
+import helmet from 'helmet';
+import multer from 'multer';
+import { rateLimit } from 'express-rate-limit';
+import { z } from 'zod';
+import {
+  calculateStorageCharge,
+  buildVehicleSearchQuery,
+  createSessionToken,
+  hashPassword,
+  hashSessionToken,
+  makeTrackingNumber,
+  normalizePlate,
+  normalizeVin,
+  US_STATE_CODES,
+  verifyPassword,
+} from './domain.js';
+
+const emailSchema = z.string().trim().email().max(254).transform((value) => value.toLowerCase());
+const stateSchema = z.string().trim().length(2).transform((value) => value.toUpperCase())
+  .refine((value) => US_STATE_CODES.includes(value), { message: 'Select a valid U.S. state.' });
+const passwordSchema = z.string().min(12).max(128);
+const roleForCompany = ['company_owner', 'dispatcher', 'driver', 'property_manager', 'law_enforcement'];
+
+function validate(schema, input) {
+  const result = schema.safeParse(input);
+  return result.success ? { data: result.data } : { error: result.error.issues[0]?.message ?? 'Invalid request.' };
+}
+
+function sendValidationError(res, message) {
+  return res.status(400).json({ error: message });
+}
+
+function createLoginRateLimiter() {
+  return rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 10,
+    standardHeaders: 'draft-8',
+    legacyHeaders: false,
+    message: { error: 'Too many attempts. Try again later.' },
+  });
+}
+
+export function createApp({ pool, sessionSecret, smtp = null, isProduction = false }) {
+  if (!sessionSecret || sessionSecret.length < 32) throw new Error('SESSION_SECRET must contain at least 32 characters.');
+  const app = express();
+  app.disable('x-powered-by');
+  app.use(helmet({ contentSecurityPolicy: { directives: { scriptSrc: ["'self'"], styleSrc: ["'self'"], imgSrc: ["'self'", 'data:'] } } }));
+  app.use(express.json({ limit: '32kb' }));
+  app.use((req, res, next) => {
+    if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) && req.get('origin')) {
+      try {
+        if (new URL(req.get('origin')).host !== req.get('host')) {
+          return res.status(403).json({ error: 'Cross-origin requests are not allowed.' });
+        }
+      } catch {
+        return res.status(403).json({ error: 'Invalid request origin.' });
+      }
+    }
+    next();
+  });
+  app.use(express.static('public', { index: 'index.html', maxAge: isProduction ? '1h' : 0 }));
+
+  const publicSearchLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 20,
+    standardHeaders: 'draft-8',
+    legacyHeaders: false,
+    message: { error: 'Search limit reached. Try again later.' },
+  });
+  const loginLimiter = createLoginRateLimiter();
+  const photoUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 5 * 1024 * 1024, files: 5 },
+  }).array('photos', 5);
+  const photoRateLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 30,
+    standardHeaders: 'draft-8',
+    legacyHeaders: false,
+    message: { error: 'Photo upload limit reached. Try again later.' },
+  });
+  const registerLimiter = rateLimit({
+    windowMs: 60 * 60 * 1000,
+    limit: 5,
+    standardHeaders: 'draft-8',
+    legacyHeaders: false,
+    message: { error: 'Registration limit reached. Try again later.' },
+  });
+  const alertLimiter = rateLimit({
+    windowMs: 60 * 60 * 1000,
+    limit: 5,
+    standardHeaders: 'draft-8',
+    legacyHeaders: false,
+    message: { error: 'Alert limit reached. Try again later.' },
+  });
+
+  async function requireUser(req, res, next) {
+    const token = req.cookies?.wtf_session ?? req.headers.cookie?.match(/(?:^|;\s*)wtf_session=([^;]+)/)?.[1];
+    if (!token || !/^[a-zA-Z0-9_-]{43}$/.test(token)) return res.status(401).json({ error: 'Sign in to continue.' });
+    try {
+      const { rows } = await pool.query(
+        `SELECT u.id, u.company_id, u.email, u.full_name, u.role, u.active,
+                c.status AS company_status, c.legal_name AS company_name
+         FROM auth_sessions s
+         JOIN users u ON u.id = s.user_id
+         LEFT JOIN companies c ON c.id = u.company_id
+         WHERE s.token_hash = $1 AND s.expires_at > now() AND u.active = true`,
+        [hashSessionToken(token, sessionSecret)],
+      );
+      if (!rows[0]) return res.status(401).json({ error: 'Session expired. Sign in again.' });
+      req.user = rows[0];
+      next();
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  function allowRoles(...roles) {
+    return (req, res, next) => {
+      if (!roles.includes(req.user.role)) return res.status(403).json({ error: 'You do not have permission to perform this action.' });
+      next();
+    };
+  }
+
+  function requireApprovedCompany(req, res, next) {
+    if (req.user.company_status !== 'approved') return res.status(403).json({ error: 'Your company must be approved before using this feature.' });
+    next();
+  }
+
+  async function audit(actor, action, entityType, entityId, details = {}) {
+    await pool.query(
+      `INSERT INTO audit_log (actor_id, company_id, action, entity_type, entity_id, details)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [actor?.id ?? null, actor?.company_id ?? null, action, entityType, entityId ?? null, JSON.stringify(details)],
+    );
+  }
+
+  app.get('/api/health', async (_req, res, next) => {
+    try {
+      await pool.query('SELECT 1');
+      res.json({ status: 'ok', database: 'connected' });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post('/api/auth/register-company', registerLimiter, async (req, res, next) => {
+    const schema = z.object({
+      legalName: z.string().trim().min(2).max(180),
+      phone: z.string().trim().min(7).max(30),
+      contactEmail: emailSchema,
+      fullName: z.string().trim().min(2).max(120),
+      email: emailSchema,
+      password: passwordSchema,
+      state: stateSchema,
+      counties: z.array(z.string().trim().min(2).max(100)).min(1).max(30),
+    });
+    const parsed = validate(schema, req.body);
+    if (parsed.error) return sendValidationError(res, parsed.error);
+    const input = parsed.data;
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const companyResult = await client.query(
+        `INSERT INTO companies (legal_name, phone, contact_email)
+         VALUES ($1, $2, $3) RETURNING id`,
+        [input.legalName, input.phone, input.contactEmail],
+      );
+      const companyId = companyResult.rows[0].id;
+      const passwordHash = await hashPassword(input.password);
+      const ownerResult = await client.query(
+        `INSERT INTO users (company_id, email, password_hash, full_name, role)
+         VALUES ($1, $2, $3, $4, 'company_owner') RETURNING id`,
+        [companyId, input.email, passwordHash, input.fullName],
+      );
+      for (const county of [...new Set(input.counties.map((name) => name.trim()))]) {
+        await client.query(
+          'INSERT INTO service_areas (company_id, state_code, county_name) VALUES ($1, $2, $3)',
+          [companyId, input.state, county],
+        );
+      }
+      await client.query(
+        `INSERT INTO audit_log (actor_id, company_id, action, entity_type, entity_id)
+         VALUES ($1, $2, 'company.registered', 'company', $2::text)`,
+        [ownerResult.rows[0].id, companyId],
+      );
+      await client.query('COMMIT');
+      res.status(201).json({ message: 'Registration received. Your company will appear after administrator approval.' });
+    } catch (error) {
+      await client.query('ROLLBACK');
+      if (error.code === '23505') return res.status(409).json({ error: 'An account already uses that email address.' });
+      next(error);
+    } finally {
+      client.release();
+    }
+  });
+
+  app.post('/api/auth/login', loginLimiter, async (req, res, next) => {
+    const parsed = validate(z.object({ email: emailSchema, password: z.string().min(1).max(128) }), req.body);
+    if (parsed.error) return sendValidationError(res, parsed.error);
+    try {
+      const { rows } = await pool.query(
+        `SELECT u.id, u.password_hash FROM users u WHERE u.email = $1 AND u.active = true`,
+        [parsed.data.email],
+      );
+      const found = rows[0];
+      const passwordHash = found?.password_hash ?? 'scrypt$00000000000000000000000000000000$' + '00'.repeat(64);
+      const passwordMatches = await verifyPassword(parsed.data.password, passwordHash);
+      if (!found || !passwordMatches) return res.status(401).json({ error: 'Email or password is incorrect.' });
+      const token = createSessionToken();
+      await pool.query(
+        `INSERT INTO auth_sessions (token_hash, user_id, expires_at)
+         VALUES ($1, $2, now() + INTERVAL '12 hours')`,
+        [hashSessionToken(token, sessionSecret), found.id],
+      );
+      res.cookie('wtf_session', token, {
+        httpOnly: true,
+        secure: isProduction,
+        sameSite: 'lax',
+        path: '/',
+        maxAge: 12 * 60 * 60 * 1000,
+      });
+      res.json({ message: 'Signed in.' });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post('/api/auth/logout', async (req, res, next) => {
+    try {
+      const token = req.headers.cookie?.match(/(?:^|;\s*)wtf_session=([^;]+)/)?.[1];
+      if (token && /^[a-zA-Z0-9_-]{43}$/.test(token)) {
+        await pool.query('DELETE FROM auth_sessions WHERE token_hash = $1', [hashSessionToken(token, sessionSecret)]);
+      }
+      res.clearCookie('wtf_session', { httpOnly: true, secure: isProduction, sameSite: 'lax', path: '/' });
+      res.json({ message: 'Signed out.' });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.get('/api/auth/me', requireUser, (req, res) => {
+    res.json({
+      user: {
+        id: req.user.id,
+        email: req.user.email,
+        fullName: req.user.full_name,
+        role: req.user.role,
+        companyId: req.user.company_id,
+        companyName: req.user.company_name,
+        companyStatus: req.user.company_status,
+      },
+    });
+  });
+
+  app.post('/api/search', publicSearchLimiter, async (req, res, next) => {
+    const schema = z.object({
+      licensePlate: z.string().trim().min(1).max(20).optional(),
+      registrationState: stateSchema.optional(),
+      vin: z.string().trim().min(5).max(30).optional(),
+      make: z.string().trim().min(1).max(80).optional(),
+      model: z.string().trim().min(1).max(80).optional(),
+      color: z.string().trim().min(1).max(60).optional(),
+      county: z.string().trim().min(2).max(100).optional(),
+      towDate: z.string().date().optional(),
+    }).refine((value) => Object.values(value).some(Boolean), { message: 'Enter at least one vehicle detail.' })
+      .refine((value) => !value.licensePlate || value.registrationState, { message: 'Select the registration state when searching by plate.' })
+      .refine((value) => value.vin || value.licensePlate || Object.values(value).filter(Boolean).length >= 3,
+        { message: 'Search by plate or VIN, or enter at least three other vehicle details.' });
+    const parsed = validate(schema, req.body);
+    if (parsed.error) return sendValidationError(res, parsed.error);
+    const search = buildVehicleSearchQuery(parsed.data);
+    try {
+      const { rows } = await pool.query(search.sql, search.values);
+      res.json({
+        results: rows.map((row) => ({
+          vehicle: [row.vehicle_color, row.make, row.model].filter(Boolean).join(' '),
+          county: row.county_name,
+          state: row.registration_state,
+          towDate: row.tow_date,
+          releaseStatus: row.release_status,
+          trackingNumber: row.tracking_number,
+          company: { name: row.company_name, phone: row.company_phone },
+          pickupArea: `${row.facility_city}, ${row.facility_state}`,
+          pickupPhone: row.facility_phone,
+        })),
+        count: rows.length,
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post('/api/alerts', alertLimiter, async (req, res, next) => {
+    const parsed = validate(z.object({
+      email: emailSchema,
+      licensePlate: z.string().trim().min(1).max(20).optional(),
+      registrationState: stateSchema.optional(),
+      vin: z.string().trim().min(5).max(30).optional(),
+    }).refine((value) => value.licensePlate || value.vin, { message: 'Enter a plate or VIN to create an alert.' })
+      .refine((value) => !value.licensePlate || value.registrationState, { message: 'Select the registration state when entering a plate.' }), req.body);
+    if (parsed.error) return sendValidationError(res, parsed.error);
+    try {
+      await pool.query(
+        `INSERT INTO missing_vehicle_alerts (email, license_plate, registration_state, vin)
+         VALUES ($1, $2, $3, $4)`,
+        [parsed.data.email, parsed.data.licensePlate ? normalizePlate(parsed.data.licensePlate) : null,
+          parsed.data.registrationState ?? null, parsed.data.vin ? normalizeVin(parsed.data.vin) : null],
+      );
+      res.status(201).json({
+        message: smtp
+          ? 'Alert saved for 30 days. We will email you if a matching record is added.'
+          : 'Alert saved for 30 days. Email delivery is not configured in this environment yet.',
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.get('/api/coverage', async (_req, res, next) => {
+    try {
+      const { rows } = await pool.query(
+        `SELECT c.legal_name AS company_name, a.state_code, a.county_name
+         FROM service_areas a JOIN companies c ON c.id = a.company_id
+         WHERE c.status = 'approved'
+         ORDER BY a.state_code, a.county_name, c.legal_name`,
+      );
+      const facilities = await pool.query(
+        `SELECT c.legal_name AS company_name, f.name AS facility_name, f.city, f.state_code
+         FROM storage_facilities f JOIN companies c ON c.id = f.company_id
+         WHERE c.status = 'approved'
+         ORDER BY f.state_code, f.city, f.name`,
+      );
+      res.json({ serviceAreas: rows, facilities: facilities.rows, count: rows.length });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.get('/api/company/status', requireUser, allowRoles(...roleForCompany), async (req, res, next) => {
+    try {
+      const { rows } = await pool.query(
+        `SELECT c.status, c.review_note, c.created_at, c.legal_name,
+                COUNT(DISTINCT f.id)::int AS facility_count,
+                COUNT(DISTINCT t.id)::int AS inventory_count
+         FROM companies c
+         LEFT JOIN storage_facilities f ON f.company_id = c.id
+         LEFT JOIN tow_events t ON t.company_id = c.id AND t.release_status <> 'released'
+         WHERE c.id = $1
+         GROUP BY c.id`,
+        [req.user.company_id],
+      );
+      res.json({ company: rows[0] });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post('/api/company/facilities', requireUser, allowRoles('company_owner', 'dispatcher'), requireApprovedCompany, async (req, res, next) => {
+    const parsed = validate(z.object({
+      name: z.string().trim().min(2).max(120),
+      address: z.string().trim().min(4).max(200),
+      city: z.string().trim().min(2).max(100),
+      state: stateSchema,
+      postalCode: z.string().trim().min(3).max(12),
+      phone: z.string().trim().min(7).max(30),
+    }), req.body);
+    if (parsed.error) return sendValidationError(res, parsed.error);
+    try {
+      const { rows } = await pool.query(
+        `INSERT INTO storage_facilities
+          (company_id, name, address, city, state_code, postal_code, public_phone)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         RETURNING id, name, city, state_code, postal_code`,
+        [req.user.company_id, parsed.data.name, parsed.data.address, parsed.data.city,
+          parsed.data.state, parsed.data.postalCode, parsed.data.phone],
+      );
+      await audit(req.user, 'facility.created', 'storage_facility', rows[0].id);
+      res.status(201).json({ facility: rows[0] });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.get('/api/company/facilities', requireUser, allowRoles(...roleForCompany), async (req, res, next) => {
+    try {
+      const { rows } = await pool.query(
+        `SELECT id, name, address, city, state_code, postal_code, public_phone
+         FROM storage_facilities WHERE company_id = $1 ORDER BY created_at`,
+        [req.user.company_id],
+      );
+      res.json({ facilities: rows });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.get('/api/company/inventory', requireUser, allowRoles(...roleForCompany), async (req, res, next) => {
+    try {
+      const { rows } = await pool.query(
+        `SELECT t.id, t.tracking_number, t.license_plate, t.registration_state, t.vin,
+                t.make, t.model, t.vehicle_color, t.vehicle_year, t.county_name,
+                t.tow_date, t.reason, t.release_status, t.storage_rate_cents,
+                f.name AS facility_name,
+                COALESCE((SELECT json_agg(json_build_object('id', p.id, 'mimeType', p.mime_type))
+                          FROM tow_photos p WHERE p.tow_event_id = t.id AND p.company_id = t.company_id), '[]'::json) AS photos
+         FROM tow_events t JOIN storage_facilities f
+           ON f.id = t.facility_id AND f.company_id = t.company_id
+         WHERE t.company_id = $1 AND t.release_status <> 'released'
+         ORDER BY t.tow_date DESC LIMIT 250`,
+        [req.user.company_id],
+      );
+      const inventory = rows.map((row) => ({
+        ...row,
+        estimatedStorageCents: calculateStorageCharge(row.storage_rate_cents, (Date.now() - new Date(row.tow_date).getTime()) / 86400000),
+      }));
+      res.json({ inventory });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post('/api/tows/:id/photos', photoRateLimiter, requireUser, allowRoles('company_owner', 'dispatcher', 'driver'), requireApprovedCompany, (req, res, next) => {
+    photoUpload(req, res, async (uploadError) => {
+      if (uploadError) return next(uploadError);
+      if (!req.files?.length) return sendValidationError(res, 'Choose at least one JPEG, PNG, or WebP photo.');
+      const signatureMatches = (file) => {
+        const bytes = file.buffer;
+        if (file.mimetype === 'image/jpeg') return bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+        if (file.mimetype === 'image/png') return bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+        if (file.mimetype === 'image/webp') return bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP';
+        return false;
+      };
+      if (req.files.some((file) => !signatureMatches(file))) {
+        return sendValidationError(res, 'Only valid JPEG, PNG, or WebP image files are accepted.');
+      }
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const event = await client.query(
+          'SELECT id FROM tow_events WHERE id = $1 AND company_id = $2',
+          [req.params.id, req.user.company_id],
+        );
+        if (!event.rowCount) {
+          await client.query('ROLLBACK');
+          return res.status(404).json({ error: 'Vehicle record not found.' });
+        }
+        const photos = [];
+        for (const file of req.files) {
+          const result = await client.query(
+            `INSERT INTO tow_photos (tow_event_id, company_id, mime_type, image_data)
+             VALUES ($1, $2, $3, $4) RETURNING id, mime_type`,
+            [req.params.id, req.user.company_id, file.mimetype, file.buffer],
+          );
+          photos.push(result.rows[0]);
+        }
+        await client.query(
+          `INSERT INTO audit_log (actor_id, company_id, action, entity_type, entity_id, details)
+           VALUES ($1, $2, 'tow.photos_uploaded', 'tow_event', $3, $4)`,
+          [req.user.id, req.user.company_id, req.params.id, JSON.stringify({ count: photos.length })],
+        );
+        await client.query('COMMIT');
+        res.status(201).json({ photos });
+      } catch (error) {
+        await client.query('ROLLBACK');
+        next(error);
+      } finally {
+        client.release();
+      }
+    });
+  });
+
+  app.get('/api/tows/:id/photos/:photoId', requireUser, allowRoles(...roleForCompany), async (req, res, next) => {
+    try {
+      const { rows } = await pool.query(
+        `SELECT p.mime_type, p.image_data
+         FROM tow_photos p JOIN tow_events t
+           ON t.id = p.tow_event_id AND t.company_id = p.company_id
+         WHERE p.id = $1 AND p.tow_event_id = $2 AND p.company_id = $3`,
+        [req.params.photoId, req.params.id, req.user.company_id],
+      );
+      if (!rows[0]) return res.status(404).json({ error: 'Photo not found.' });
+      res.set({ 'Content-Type': rows[0].mime_type, 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' });
+      res.send(rows[0].image_data);
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post('/api/tows', requireUser, allowRoles('company_owner', 'dispatcher', 'driver'), requireApprovedCompany, async (req, res, next) => {
+    const parsed = validate(z.object({
+      facilityId: z.string().uuid(),
+      licensePlate: z.string().trim().min(1).max(20),
+      registrationState: stateSchema,
+      vin: z.string().trim().min(5).max(30).optional().or(z.literal('')),
+      make: z.string().trim().min(1).max(80),
+      model: z.string().trim().min(1).max(80),
+      color: z.string().trim().max(60).optional(),
+      year: z.coerce.number().int().min(1886).max(2200).optional(),
+      county: z.string().trim().min(2).max(100),
+      towDate: z.string().date(),
+      reason: z.string().trim().min(5).max(500),
+      dailyRateCents: z.coerce.number().int().min(0).max(100000),
+    }), req.body);
+    if (parsed.error) return sendValidationError(res, parsed.error);
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const facility = await client.query(
+        'SELECT id FROM storage_facilities WHERE id = $1 AND company_id = $2',
+        [parsed.data.facilityId, req.user.company_id],
+      );
+      if (!facility.rowCount) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ error: 'Choose a storage facility belonging to your company.' });
+      }
+      const trackingNumber = makeTrackingNumber();
+      const result = await client.query(
+        `INSERT INTO tow_events
+         (tracking_number, company_id, facility_id, created_by, license_plate, registration_state,
+          vin, make, model, vehicle_color, vehicle_year, county_name, tow_date, reason, storage_rate_cents)
+         VALUES ($1, $2, $3, $4, $5, $6, NULLIF($7, ''), $8, $9, NULLIF($10, ''),
+          $11, $12, $13, $14, $15)
+         RETURNING id, tracking_number`,
+        [trackingNumber, req.user.company_id, parsed.data.facilityId, req.user.id,
+          normalizePlate(parsed.data.licensePlate), parsed.data.registrationState,
+          parsed.data.vin ? normalizeVin(parsed.data.vin) : '', parsed.data.make, parsed.data.model,
+          parsed.data.color ?? '', parsed.data.year ?? null, parsed.data.county, parsed.data.towDate,
+          parsed.data.reason, parsed.data.dailyRateCents],
+      );
+      const matchingAlerts = await client.query(
+        `SELECT a.id, a.email
+         FROM missing_vehicle_alerts a
+         WHERE a.matched_at IS NULL AND a.expires_at > now()
+           AND ((a.license_plate IS NOT NULL AND upper(a.license_plate) = upper($1)
+                 AND a.registration_state = $2)
+             OR (a.vin IS NOT NULL AND $3 <> '' AND upper(a.vin) = upper($3)))
+         FOR UPDATE`,
+        [normalizePlate(parsed.data.licensePlate), parsed.data.registrationState,
+          parsed.data.vin ? normalizeVin(parsed.data.vin) : ''],
+      );
+      if (matchingAlerts.rowCount) {
+        const alertIds = matchingAlerts.rows.map((row) => row.id);
+        await client.query('UPDATE missing_vehicle_alerts SET matched_at = now() WHERE id = ANY($1::uuid[])', [alertIds]);
+        await client.query(
+          `INSERT INTO alert_notifications (alert_id, tow_event_id, email)
+           SELECT id, $2, email FROM missing_vehicle_alerts WHERE id = ANY($1::uuid[])
+           ON CONFLICT (alert_id, tow_event_id) DO NOTHING`,
+          [alertIds, result.rows[0].id],
+        );
+      }
+      await client.query(
+        `INSERT INTO audit_log (actor_id, company_id, action, entity_type, entity_id, details)
+         VALUES ($1, $2, 'tow.created', 'tow_event', $3, $4)`,
+        [req.user.id, req.user.company_id, result.rows[0].id, JSON.stringify({ trackingNumber })],
+      );
+      await client.query('COMMIT');
+      res.status(201).json({
+        tow: result.rows[0],
+        alertMatches: matchingAlerts.rowCount,
+        alertDelivery: matchingAlerts.rowCount ? 'queued' : 'none',
+      });
+    } catch (error) {
+      await client.query('ROLLBACK');
+      next(error);
+    } finally {
+      client.release();
+    }
+  });
+
+  app.patch('/api/company/inventory/:id/status', requireUser, allowRoles('company_owner', 'dispatcher'), requireApprovedCompany, async (req, res, next) => {
+    const parsed = validate(z.object({ releaseStatus: z.enum(['awaiting_payment', 'ready_for_pickup', 'released']) }), req.body);
+    if (parsed.error) return sendValidationError(res, parsed.error);
+    try {
+      const { rows } = await pool.query(
+        `UPDATE tow_events SET release_status = $1,
+           released_at = CASE WHEN $1 = 'released' THEN now() ELSE NULL END
+         WHERE id = $2 AND company_id = $3
+         RETURNING id, tracking_number, release_status`,
+        [parsed.data.releaseStatus, req.params.id, req.user.company_id],
+      );
+      if (!rows[0]) return res.status(404).json({ error: 'Vehicle record not found.' });
+      await audit(req.user, 'tow.status_changed', 'tow_event', rows[0].id, { releaseStatus: rows[0].release_status });
+      res.json({ tow: rows[0] });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post('/api/company/users', requireUser, allowRoles('company_owner'), requireApprovedCompany, async (req, res, next) => {
+    const parsed = validate(z.object({
+      fullName: z.string().trim().min(2).max(120),
+      email: emailSchema,
+      password: passwordSchema,
+      role: z.enum(['dispatcher', 'driver', 'property_manager', 'law_enforcement']),
+    }), req.body);
+    if (parsed.error) return sendValidationError(res, parsed.error);
+    try {
+      const passwordHash = await hashPassword(parsed.data.password);
+      const { rows } = await pool.query(
+        `INSERT INTO users (company_id, email, password_hash, full_name, role)
+         VALUES ($1, $2, $3, $4, $5) RETURNING id, email, full_name, role`,
+        [req.user.company_id, parsed.data.email, passwordHash, parsed.data.fullName, parsed.data.role],
+      );
+      await audit(req.user, 'user.created', 'user', rows[0].id, { role: rows[0].role });
+      res.status(201).json({ user: rows[0] });
+    } catch (error) {
+      if (error.code === '23505') return res.status(409).json({ error: 'An account already uses that email address.' });
+      next(error);
+    }
+  });
+
+  app.get('/api/admin/companies', requireUser, allowRoles('administrator'), async (_req, res, next) => {
+    try {
+      const { rows } = await pool.query(
+        `SELECT c.id, c.legal_name, c.phone, c.contact_email, c.status, c.review_note, c.created_at,
+                u.full_name AS owner_name,
+                COALESCE(json_agg(json_build_object('state', a.state_code, 'county', a.county_name))
+                  FILTER (WHERE a.id IS NOT NULL), '[]'::json) AS service_areas
+         FROM companies c JOIN users u ON u.company_id = c.id AND u.role = 'company_owner'
+         LEFT JOIN service_areas a ON a.company_id = c.id
+         GROUP BY c.id, u.full_name ORDER BY c.created_at DESC`,
+      );
+      res.json({ companies: rows });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.patch('/api/admin/companies/:id/review', requireUser, allowRoles('administrator'), async (req, res, next) => {
+    const parsed = validate(z.object({
+      status: z.enum(['approved', 'rejected', 'suspended']),
+      note: z.string().trim().max(500).optional(),
+    }), req.body);
+    if (parsed.error) return sendValidationError(res, parsed.error);
+    try {
+      const { rows } = await pool.query(
+        `UPDATE companies SET status = $1, review_note = $2,
+           approved_at = CASE WHEN $1 = 'approved' THEN now() ELSE NULL END
+         WHERE id = $3 RETURNING id, legal_name, status`,
+        [parsed.data.status, parsed.data.note ?? null, req.params.id],
+      );
+      if (!rows[0]) return res.status(404).json({ error: 'Company not found.' });
+      await audit(req.user, `company.${parsed.data.status}`, 'company', rows[0].id, { note: parsed.data.note ?? null });
+      res.json({ company: rows[0] });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.get('/api/admin/audit', requireUser, allowRoles('administrator'), async (_req, res, next) => {
+    try {
+      const { rows } = await pool.query(
+        `SELECT l.action, l.entity_type, l.entity_id, l.details, l.created_at,
+                u.email AS actor_email, c.legal_name AS company_name
+         FROM audit_log l LEFT JOIN users u ON u.id = l.actor_id
+         LEFT JOIN companies c ON c.id = l.company_id
+         ORDER BY l.created_at DESC LIMIT 200`,
+      );
+      res.json({ auditLog: rows });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.get('/api/admin/alerts', requireUser, allowRoles('administrator'), async (_req, res, next) => {
+    try {
+      const { rows } = await pool.query(
+        `SELECT status, COUNT(*)::int AS count
+         FROM alert_notifications GROUP BY status ORDER BY status`,
+      );
+      res.json({ deliveryQueue: rows });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.use((err, _req, res, _next) => {
+    console.error('Request failed:', err);
+    if (res.headersSent) return;
+    if (err instanceof multer.MulterError) {
+      const status = err.code === 'LIMIT_FILE_SIZE' || err.code === 'LIMIT_FILE_COUNT' ? 413 : 400;
+      return res.status(status).json({ error: 'Upload limited to five photos, each no larger than 5 MB.' });
+    }
+    res.status(500).json({ error: 'The request could not be completed.' });
+  });
+
+  return app;
+}

@@ -246,7 +246,7 @@ function renderCoverageRows(data) {
     <div class="coverage-row"><span><strong>${escapeHtml(area.county_name)} County</strong><small>${escapeHtml(area.state_code)}</small></span><span>${escapeHtml(area.company_name)}</span></div>`).join('');
 }
 
-function companyPortalHtml(company, facilities, inventoryPage, billing, members, claims, user) {
+function companyPortalHtml(company, facilities, inventoryPage, billing, members, claims, incidents, user) {
   const isPending = company?.status !== 'approved';
   const canDispatch = ['company_owner', 'dispatcher'].includes(user.role);
   const canSubmitTow = ['company_owner', 'dispatcher', 'driver'].includes(user.role);
@@ -273,6 +273,33 @@ function companyPortalHtml(company, facilities, inventoryPage, billing, members,
             <button class="button button-outline button-small" data-claim-status="${escapeHtml(claim.id)}" data-next-status="rejected" type="button">Reject</button>` : ''}
         </div>
       </article>`).join('')}</div>` : '<p class="muted">No recovery claims have been submitted.</p>'}
+    </section>` : ''}
+    ${['property_manager', 'company_owner', 'dispatcher'].includes(user.role) ? `<section class="portal-section"><div class="section-title-row"><h3>Property tow incidents</h3><span class="privacy-note">${incidents.length} incidents</span></div>
+      ${['property_manager', 'company_owner', 'dispatcher'].includes(user.role) ? `<form class="compact-form" data-form="property-incident">
+        <label>Property name<input name="propertyName" required></label>
+        <label>Property address<input name="propertyAddress" required></label>
+        <label>License plate<input name="licensePlate" required></label>
+        <label>Registration state${statesSelect('registrationState')}</label>
+        <label>VIN (optional)<input name="vin"></label>
+        <label>Incident date<input name="incidentDate" type="date" required></label>
+        <label>Reason for tow<input name="reason" minlength="5" required></label>
+        <button class="button button-dark" type="submit">Submit incident</button>
+      </form>` : ''}
+      ${incidents.length ? `<div class="incident-list">${incidents.map((incident) => `<article class="incident-record">
+        <div><strong>${escapeHtml(incident.property_name)}</strong><span>${escapeHtml(incident.property_address)} · ${escapeHtml(incident.license_plate)} ${escapeHtml(incident.registration_state)}</span><small>${escapeHtml(incident.incident_date)} · ${escapeHtml(incident.reason)}</small><p>${escapeHtml(incident.status.replaceAll('_', ' '))}${incident.review_note ? ` · ${escapeHtml(incident.review_note)}` : ''}</p></div>
+        ${['company_owner', 'dispatcher'].includes(user.role) && incident.status === 'submitted' ? `<div class="incident-actions"><button class="button button-orange button-small" data-property-status="${escapeHtml(incident.id)}" data-next-status="accepted" type="button">Accept</button><button class="button button-outline button-small" data-property-status="${escapeHtml(incident.id)}" data-next-status="declined" type="button">Decline</button></div>` : ''}
+      </article>`).join('')}</div>` : '<p class="muted">No property incidents are recorded.</p>'}
+    </section>` : ''}
+    ${['law_enforcement', 'company_owner', 'dispatcher'].includes(user.role) ? `<section class="portal-section"><h3>Law-enforcement lookup</h3>
+      <p class="form-hint">Authorized agency purpose only. Lookup activity is recorded in the company audit log.</p>
+      <form class="compact-form" data-form="law-lookup">
+        <label>Tracking number<input name="trackingNumber" placeholder="WTF-..."></label>
+        <label>License plate<input name="licensePlate"></label>
+        <label>Registration state${statesSelect('registrationState')}</label>
+        <label>VIN<input name="vin"></label>
+        <button class="button button-dark" type="submit">Lookup vehicle</button>
+      </form>
+      <div id="law-lookup-results"></div>
     </section>` : ''}
     ${user.role === 'company_owner' && !isPending ? `<section class="portal-section">
       <div class="section-title-row"><h3>Team access</h3><span class="privacy-note">${members.length} team members</span></div>
@@ -338,15 +365,16 @@ async function openPortal() {
       renderAdminPortal(companiesData.companies, auditData.auditLog, alertData.deliveryQueue, target);
       return;
     }
-    const [companyData, facilitiesData, inventoryData, billingData, membersData, claimsData] = await Promise.all([
+    const [companyData, facilitiesData, inventoryData, billingData, membersData, claimsData, incidentsData] = await Promise.all([
       api('/api/company/status'),
       api('/api/company/facilities'),
       api('/api/company/inventory'),
       api('/api/billing/status'),
       user.role === 'company_owner' ? api('/api/company/users') : Promise.resolve({ users: [] }),
       ['company_owner', 'dispatcher'].includes(user.role) ? api('/api/company/recovery-claims') : Promise.resolve({ claims: [] }),
+      ['property_manager', 'company_owner', 'dispatcher'].includes(user.role) ? api('/api/property/incidents') : Promise.resolve({ incidents: [] }),
     ]);
-    target.innerHTML = companyPortalHtml(companyData.company, facilitiesData.facilities, inventoryData, billingData, membersData.users, claimsData.claims, user);
+    target.innerHTML = companyPortalHtml(companyData.company, facilitiesData.facilities, inventoryData, billingData, membersData.users, claimsData.claims, incidentsData.incidents, user);
   } catch (error) {
     closeDialog($('#portal-dialog'));
     toast(error.message, true);
@@ -463,6 +491,24 @@ document.addEventListener('click', async (event) => {
     );
     if (!reviewNote || reviewNote.trim().length < 3) {
       toast('A review note of at least 3 characters is required.', true);
+      return;
+    }
+    const propertyReview = event.target.closest('[data-property-status]');
+    if (propertyReview) {
+      const status = propertyReview.dataset.nextStatus;
+      const reviewNote = window.prompt(status === 'accepted' ? 'Acceptance note:' : 'Decline reason:', '');
+      if (!reviewNote || reviewNote.trim().length < 3) {
+        toast('A review note of at least 3 characters is required.', true);
+        return;
+      }
+      try {
+        await api(`/api/property/incidents/${propertyReview.dataset.propertyStatus}/status`, {
+          method: 'PATCH',
+          body: JSON.stringify({ status, reviewNote }),
+        });
+        await openPortal();
+        toast(`Property incident ${status}.`);
+      } catch (error) { toast(error.message, true); }
       return;
     }
     try {
@@ -582,6 +628,18 @@ document.addEventListener('submit', async (event) => {
       await api('/api/company/users', { method: 'POST', body: JSON.stringify(values) });
       toast('Team member added.');
       await openPortal();
+    } else if (formType === 'property-incident') {
+      Object.keys(values).forEach((key) => { if (!values[key]) delete values[key]; });
+      await api('/api/property/incidents', { method: 'POST', body: JSON.stringify(values) });
+      toast('Property incident submitted.');
+      await openPortal();
+    } else if (formType === 'law-lookup') {
+      Object.keys(values).forEach((key) => { if (!values[key]) delete values[key]; });
+      const result = await api('/api/law-enforcement/lookup', { method: 'POST', body: JSON.stringify(values) });
+      const target = $('#law-lookup-results');
+      target.innerHTML = result.records.length
+        ? `<div class="lookup-list">${result.records.map((record) => `<article class="lookup-record"><strong>${escapeHtml(record.tracking_number)} · ${escapeHtml(record.license_plate)} ${escapeHtml(record.registration_state)}</strong><span>${escapeHtml([record.vehicle_year, record.vehicle_color, record.make, record.model].filter(Boolean).join(' '))}</span><span>${escapeHtml(record.facility_name)} · ${escapeHtml(record.facility_address)}, ${escapeHtml(record.facility_city)}, ${escapeHtml(record.facility_state)} ${escapeHtml(record.postal_code)}</span><small>Released status: ${escapeHtml(record.release_status)} · ${escapeHtml(record.authorizationNotice)}</small></article>`).join('')}</div>`
+        : '<p class="muted">No matching company record was found.</p>';
     } else if (formType === 'photos') {
       const body = new FormData(form);
       await api(`/api/tows/${form.dataset.towId}/photos`, { method: 'POST', body });

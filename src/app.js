@@ -882,6 +882,142 @@ export function createApp({
     }
   });
 
+  app.post('/api/property/incidents', requireUser, allowRoles('property_manager', 'company_owner', 'dispatcher'), requireApprovedCompany, async (req, res, next) => {
+    const parsed = validate(z.object({
+      propertyName: z.string().trim().min(2).max(120),
+      propertyAddress: z.string().trim().min(5).max(200),
+      licensePlate: z.string().trim().min(1).max(20),
+      registrationState: stateSchema,
+      vin: z.string().trim().min(5).max(30).optional().or(z.literal('')),
+      incidentDate: z.string().date(),
+      reason: z.string().trim().min(5).max(500),
+    }), req.body);
+    if (parsed.error) return sendValidationError(res, parsed.error);
+    try {
+      const { rows } = await pool.query(
+        `INSERT INTO property_tow_requests
+         (company_id, requested_by, property_name, property_address, license_plate,
+          registration_state, vin, incident_date, reason)
+         VALUES ($1, $2, $3, $4, $5, $6, NULLIF($7, ''), $8, $9)
+         RETURNING id, status, created_at`,
+        [
+          req.user.company_id,
+          req.user.id,
+          parsed.data.propertyName,
+          parsed.data.propertyAddress,
+          normalizePlate(parsed.data.licensePlate),
+          parsed.data.registrationState,
+          parsed.data.vin ? normalizeVin(parsed.data.vin) : '',
+          parsed.data.incidentDate,
+          parsed.data.reason,
+        ],
+      );
+      await audit(req.user, 'property_incident.submitted', 'property_tow_request', rows[0].id);
+      res.status(201).json({ incident: rows[0] });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.get('/api/property/incidents', requireUser, allowRoles('property_manager', 'company_owner', 'dispatcher'), requireApprovedCompany, async (req, res, next) => {
+    try {
+      const { rows } = await pool.query(
+        `SELECT p.id, p.property_name, p.property_address, p.license_plate,
+                p.registration_state, p.vin, p.incident_date, p.reason, p.status,
+                p.review_note, p.created_at, p.reviewed_at,
+                u.full_name AS requested_by_name
+         FROM property_tow_requests p
+         JOIN users u ON u.id = p.requested_by
+         WHERE p.company_id = $1
+           AND ($2 <> 'property_manager' OR p.requested_by = $3)
+         ORDER BY p.created_at DESC LIMIT 250`,
+        [req.user.company_id, req.user.role, req.user.id],
+      );
+      res.json({ incidents: rows });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.patch('/api/property/incidents/:id/status', requireUser, allowRoles('company_owner', 'dispatcher'), requireApprovedCompany, async (req, res, next) => {
+    const incidentId = z.string().uuid().safeParse(req.params.id);
+    if (!incidentId.success) return sendValidationError(res, 'Choose a valid property incident.');
+    const parsed = validate(z.object({
+      status: z.enum(['accepted', 'declined', 'completed']),
+      reviewNote: z.string().trim().min(3).max(1000),
+    }), req.body);
+    if (parsed.error) return sendValidationError(res, parsed.error);
+    try {
+      const { rows } = await pool.query(
+        `UPDATE property_tow_requests SET status = $1, review_note = $2,
+           reviewed_by = $3, reviewed_at = now()
+         WHERE id = $4 AND company_id = $5
+         RETURNING id, property_name, status`,
+        [parsed.data.status, parsed.data.reviewNote, req.user.id, incidentId.data, req.user.company_id],
+      );
+      if (!rows[0]) return res.status(404).json({ error: 'Property incident not found.' });
+      await audit(req.user, `property_incident.${parsed.data.status}`, 'property_tow_request', rows[0].id);
+      res.json({ incident: rows[0] });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post('/api/law-enforcement/lookup', requireUser, allowRoles('law_enforcement', 'company_owner', 'dispatcher'), requireApprovedCompany, async (req, res, next) => {
+    const parsed = validate(z.object({
+      trackingNumber: z.string().trim().regex(/^WTF-[A-F0-9]{12}$/).optional(),
+      licensePlate: z.string().trim().min(1).max(20).optional(),
+      registrationState: stateSchema.optional(),
+      vin: z.string().trim().min(5).max(30).optional(),
+    }).refine((value) =>
+      value.trackingNumber || (value.licensePlate && value.registrationState) || value.vin,
+      { message: 'Enter a tracking number, plate and state, or VIN.' },
+    ), req.body);
+    if (parsed.error) return sendValidationError(res, parsed.error);
+    const values = [req.user.company_id];
+    const filters = [];
+    if (parsed.data.trackingNumber) {
+      values.push(parsed.data.trackingNumber);
+      filters.push(`t.tracking_number = $${values.length}`);
+    }
+    if (parsed.data.licensePlate) {
+      values.push(normalizePlate(parsed.data.licensePlate));
+      filters.push(`upper(t.license_plate) = upper($${values.length})`);
+      values.push(parsed.data.registrationState);
+      filters.push(`t.registration_state = $${values.length}`);
+    }
+    if (parsed.data.vin) {
+      values.push(normalizeVin(parsed.data.vin));
+      filters.push(`upper(t.vin) = upper($${values.length})`);
+    }
+    try {
+      const { rows } = await pool.query(
+        `SELECT t.id, t.tracking_number, t.license_plate, t.registration_state, t.vin,
+                t.make, t.model, t.vehicle_color, t.vehicle_year, t.tow_date, t.reason,
+                t.release_status, f.name AS facility_name, f.address AS facility_address,
+                f.city AS facility_city, f.state_code AS facility_state, f.postal_code,
+                f.public_phone AS facility_phone
+         FROM tow_events t JOIN storage_facilities f
+           ON f.id = t.facility_id AND f.company_id = t.company_id
+         WHERE t.company_id = $1 AND ${filters.join(' AND ')}
+         ORDER BY t.tow_date DESC LIMIT 25`,
+        values,
+      );
+      await audit(req.user, 'law_enforcement.lookup', 'tow_event', null, {
+        matchedCount: rows.length,
+        lookupType: parsed.data.trackingNumber ? 'tracking' : parsed.data.vin ? 'vin' : 'plate',
+      });
+      res.json({
+        records: rows.map((row) => ({
+          ...row,
+          authorizationNotice: 'Use is restricted to authorized law-enforcement purpose. Verify identity and agency authority outside this system.',
+        })),
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
   app.post('/api/company/users', requireUser, allowRoles('company_owner'), requireApprovedCompany, async (req, res, next) => {
     const parsed = validate(z.object({
       fullName: z.string().trim().min(2).max(120),

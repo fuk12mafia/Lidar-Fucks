@@ -167,6 +167,15 @@ input::placeholder { color: #777; }
 .claim-record strong { font-size: 11px; }
 .claim-record span, .claim-record small, .claim-record p { color: #a6a39d; font-size: 10px; margin: 0; }
 .claim-actions { display: flex; flex-wrap: wrap; justify-content: end; gap: 6px; width: 290px; }
+.incident-list, .lookup-list { display: flex; flex-direction: column; }
+.incident-record { display: flex; justify-content: space-between; align-items: start; gap: 12px; padding: 12px 0; border-bottom: 1px solid #303030; }
+.incident-record > div:first-child { display: flex; flex-direction: column; gap: 5px; }
+.incident-record strong { font-size: 11px; }
+.incident-record span, .incident-record small, .incident-record p { color: #a6a39d; font-size: 10px; margin: 0; }
+.incident-actions { display: flex; gap: 6px; }
+.lookup-record { display: flex; flex-direction: column; gap: 5px; margin-top: 12px; padding: 12px; border: 1px solid #373737; background: #1c1c1c; }
+.lookup-record strong { font-size: 11px; }
+.lookup-record span, .lookup-record small { color: #a6a39d; font-size: 10px; }
 .membership-current { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; padding: 13px; margin-bottom: 12px; background: #222; }
 .membership-current > span { color: #a7a49f; font-size: 9px; letter-spacing: .06em; }
 .membership-current strong { color: var(--orange); font-family: 'Barlow Condensed',Impact,sans-serif; font-size: 20px; text-transform: uppercase; }

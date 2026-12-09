@@ -594,3 +594,141 @@ test('public recovery claims require an active tracking number and ownership att
     await new Promise((resolve) => claimServer.close(resolve));
   }
 });
+
+test('property incidents are company-scoped and law lookup is limited to authorized roles', async () => {
+  const sessionSecret = 'x'.repeat(32);
+  const companyId = 'c1100000-0000-4000-8000-000000000001';
+  let role = 'property_manager';
+  const pool = {
+    async query(sql, values = []) {
+      if (sql.includes('SELECT u.id, u.password_hash FROM users')) {
+        return {
+          rows: [{
+            id: role === 'property_manager'
+              ? 'd1100000-0000-4000-8000-000000000001'
+              : 'd2100000-0000-4000-8000-000000000001',
+            password_hash: await hashPassword('correct horse battery staple'),
+          }],
+        };
+      }
+      if (sql.includes('INSERT INTO auth_sessions')) return { rows: [] };
+      if (sql.includes('FROM auth_sessions s')) {
+        return {
+          rows: [{
+            id: role === 'property_manager'
+              ? 'd1100000-0000-4000-8000-000000000001'
+              : 'd2100000-0000-4000-8000-000000000001',
+            company_id: companyId,
+            email: `${role}@example.com`,
+            full_name: role,
+            role,
+            active: true,
+            company_status: 'approved',
+            company_name: 'Operator',
+          }],
+        };
+      }
+      if (sql.includes('INSERT INTO property_tow_requests')) {
+        assert.equal(values[0], companyId);
+        return {
+          rowCount: 1,
+          rows: [{ id: 'e1100000-0000-4000-8000-000000000001', status: 'submitted', created_at: new Date() }],
+        };
+      }
+      if (sql.includes('INSERT INTO audit_log')) return { rowCount: 1, rows: [] };
+      throw new Error(`Unexpected SQL in partner portal test: ${sql}`);
+    },
+    async connect() {
+      return {
+        async query(sql, values = []) {
+          if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rowCount: 0, rows: [] };
+          if (sql.includes('INSERT INTO property_tow_requests')) {
+            assert.equal(values[0], companyId);
+            return {
+              rowCount: 1,
+              rows: [{ id: 'e1100000-0000-4000-8000-000000000001', status: 'submitted', created_at: new Date() }],
+            };
+          }
+          if (sql.includes('INSERT INTO audit_log')) return { rowCount: 1, rows: [] };
+          throw new Error(`Unexpected transactional SQL in partner portal test: ${sql}`);
+        },
+        release() {},
+      };
+    },
+  };
+  const partnerServer = createServer(createApp({ pool, sessionSecret }));
+  await new Promise((resolve) => partnerServer.listen(0, '127.0.0.1', resolve));
+  const partnerUrl = `http://127.0.0.1:${partnerServer.address().port}`;
+  try {
+    const propertyLogin = await fetch(`${partnerUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'property_manager@example.com', password: 'correct horse battery staple' }),
+    });
+    const propertyCookie = propertyLogin.headers.get('set-cookie').split(';')[0];
+    const incident = await fetch(`${partnerUrl}/api/property/incidents`, {
+      method: 'POST',
+      headers: { cookie: propertyCookie, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        propertyName: 'Test Plaza',
+        propertyAddress: '100 Test Way',
+        licensePlate: 'TEST123',
+        registrationState: 'SC',
+        incidentDate: '2026-12-09',
+        reason: 'Unauthorized parking',
+      }),
+    });
+    assert.equal(incident.status, 201);
+    assert.equal((await incident.json()).incident.status, 'submitted');
+
+    role = 'law_enforcement';
+    const lawLogin = await fetch(`${partnerUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'law_enforcement@example.com', password: 'correct horse battery staple' }),
+    });
+    const lawCookie = lawLogin.headers.get('set-cookie').split(';')[0];
+    const unauthorizedLookup = await fetch(`${partnerUrl}/api/property/incidents`, {
+      headers: { cookie: lawCookie },
+    });
+    assert.equal(unauthorizedLookup.status, 403);
+
+    pool.query = async (sql, values = []) => {
+      if (sql.includes('FROM tow_events t JOIN storage_facilities f')) {
+        assert.equal(values[0], companyId);
+        return {
+          rows: [{
+            tracking_number: 'WTF-0123456789AB',
+            license_plate: 'TEST123',
+            registration_state: 'SC',
+            facility_address: '200 Facility Road',
+          }],
+        };
+      }
+      if (sql.includes('INSERT INTO audit_log')) return { rowCount: 1, rows: [] };
+      if (sql.includes('FROM auth_sessions s')) {
+        return {
+          rows: [{
+            id: 'd2100000-0000-4000-8000-000000000001',
+            company_id: companyId,
+            email: 'law_enforcement@example.com',
+            full_name: 'Law Enforcement',
+            role: 'law_enforcement',
+            active: true,
+            company_status: 'approved',
+            company_name: 'Operator',
+          }],
+        };
+      }
+      throw new Error(`Unexpected SQL in law lookup test: ${sql}`);
+    };
+    const lookup = await fetch(`${partnerUrl}/api/law-enforcement/lookup`, {
+      method: 'POST',
+      headers: { cookie: lawCookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ licensePlate: 'TEST123', registrationState: 'SC' }),
+    });
+    assert.equal(lookup.status, 200);
+  } finally {
+    await new Promise((resolve) => partnerServer.close(resolve));
+  }
+});

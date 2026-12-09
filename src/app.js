@@ -765,6 +765,24 @@ export function createApp({
         await client.query('ROLLBACK');
         return res.status(404).json({ error: 'Choose a storage facility belonging to your company.' });
       }
+      const duplicate = await client.query(
+        `SELECT id, tracking_number, tow_date
+         FROM tow_events
+         WHERE company_id = $1
+           AND release_status <> 'released'
+           AND upper(license_plate) = upper($2)
+           AND registration_state = $3
+           AND tow_date BETWEEN ($4::date - INTERVAL '30 days') AND ($4::date + INTERVAL '30 days')
+           AND ($5 = '' OR vin IS NOT NULL AND upper(vin) = upper($5))
+         ORDER BY tow_date DESC LIMIT 5`,
+        [
+          req.user.company_id,
+          normalizePlate(parsed.data.licensePlate),
+          parsed.data.registrationState,
+          parsed.data.towDate,
+          parsed.data.vin ? normalizeVin(parsed.data.vin) : '',
+        ],
+      );
       const trackingNumber = makeTrackingNumber();
       const result = await client.query(
         `INSERT INTO tow_events
@@ -805,11 +823,27 @@ export function createApp({
          VALUES ($1, $2, 'tow.created', 'tow_event', $3, $4)`,
         [req.user.id, req.user.company_id, result.rows[0].id, JSON.stringify({ trackingNumber })],
       );
+      if (duplicate.rowCount) {
+        await client.query(
+          `INSERT INTO fraud_events
+           (company_id, tow_event_id, type, severity, details)
+           VALUES ($1, $2, 'duplicate_tow_submission', 'high', $3)`,
+          [
+            req.user.company_id,
+            result.rows[0].id,
+            JSON.stringify({
+              existingTrackingNumbers: duplicate.rows.map((row) => row.tracking_number),
+              submittedTrackingNumber: trackingNumber,
+            }),
+          ],
+        );
+      }
       await client.query('COMMIT');
       res.status(201).json({
         tow: result.rows[0],
         alertMatches: matchingAlerts.rowCount,
         alertDelivery: matchingAlerts.rowCount ? 'queued' : 'none',
+        fraudReview: duplicate.rowCount ? 'duplicate_possible' : null,
       });
     } catch (error) {
       await client.query('ROLLBACK');
@@ -1159,6 +1193,51 @@ export function createApp({
          FROM alert_notifications GROUP BY status ORDER BY status`,
       );
       res.json({ deliveryQueue: rows });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.get('/api/admin/fraud-events', requireUser, allowRoles('administrator'), async (_req, res, next) => {
+    try {
+      const { rows } = await pool.query(
+        `SELECT f.id, f.type, f.severity, f.status, f.details, f.review_note,
+                f.created_at, f.reviewed_at, f.tow_event_id,
+                c.legal_name AS company_name, u.email AS reviewed_by_email
+         FROM fraud_events f
+         JOIN companies c ON c.id = f.company_id
+         LEFT JOIN users u ON u.id = f.reviewed_by
+         ORDER BY
+           CASE f.severity WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END,
+           f.created_at DESC LIMIT 250`,
+      );
+      res.json({ fraudEvents: rows });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.patch('/api/admin/fraud-events/:id/status', requireUser, allowRoles('administrator'), async (req, res, next) => {
+    const eventId = z.string().uuid().safeParse(req.params.id);
+    if (!eventId.success) return sendValidationError(res, 'Choose a valid fraud event.');
+    const parsed = validate(z.object({
+      status: z.enum(['investigating', 'cleared', 'confirmed']),
+      reviewNote: z.string().trim().min(3).max(1000),
+    }), req.body);
+    if (parsed.error) return sendValidationError(res, parsed.error);
+    try {
+      const { rows } = await pool.query(
+        `UPDATE fraud_events SET status = $1, review_note = $2, reviewed_by = $3,
+           reviewed_at = now()
+         WHERE id = $4
+         RETURNING id, type, status`,
+        [parsed.data.status, parsed.data.reviewNote, req.user.id, eventId.data],
+      );
+      if (!rows[0]) return res.status(404).json({ error: 'Fraud event not found.' });
+      await audit(req.user, `fraud_event.${parsed.data.status}`, 'fraud_event', rows[0].id, {
+        type: rows[0].type,
+      });
+      res.json({ fraudEvent: rows[0] });
     } catch (error) {
       next(error);
     }

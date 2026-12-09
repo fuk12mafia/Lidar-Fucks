@@ -361,8 +361,13 @@ async function openPortal() {
     target.innerHTML = '<p class="muted">Loading your secure portal…</p>';
     openDialog($('#portal-dialog'));
     if (user.role === 'administrator') {
-      const [companiesData, auditData, alertData] = await Promise.all([api('/api/admin/companies'), api('/api/admin/audit'), api('/api/admin/alerts')]);
-      renderAdminPortal(companiesData.companies, auditData.auditLog, alertData.deliveryQueue, target);
+      const [companiesData, auditData, alertData, fraudData] = await Promise.all([
+        api('/api/admin/companies'),
+        api('/api/admin/audit'),
+        api('/api/admin/alerts'),
+        api('/api/admin/fraud-events'),
+      ]);
+      renderAdminPortal(companiesData.companies, auditData.auditLog, alertData.deliveryQueue, fraudData.fraudEvents, target);
       return;
     }
     const [companyData, facilitiesData, inventoryData, billingData, membersData, claimsData, incidentsData] = await Promise.all([
@@ -381,7 +386,7 @@ async function openPortal() {
   }
 }
 
-function renderAdminPortal(companies, auditLog, deliveryQueue, target) {
+function renderAdminPortal(companies, auditLog, deliveryQueue, fraudEvents, target) {
   const notificationCount = deliveryQueue.reduce((sum, item) => sum + item.count, 0);
   target.innerHTML = `
     <div class="portal-header"><div><p class="eyebrow">NETWORK CONTROL</p><h2>Administrator command center</h2></div>
@@ -394,6 +399,12 @@ function renderAdminPortal(companies, auditLog, deliveryQueue, target) {
     </section>
     <section class="portal-section"><h3>Missing vehicle alerts</h3>
       ${notificationCount ? `<div class="coverage-list">${deliveryQueue.map((item) => `<div class="coverage-row"><span><strong>${escapeHtml(item.status)}</strong></span><span>${item.count} notifications</span></div>`).join('')}</div>` : '<p class="muted">No matching alert notifications are queued.</p>'}
+    </section>
+    <section class="portal-section"><div class="section-title-row"><h3>Fraud review queue</h3><span class="privacy-note">${fraudEvents.length} events</span></div>
+      ${fraudEvents.length ? `<div class="fraud-list">${fraudEvents.map((event) => `<article class="fraud-record">
+        <div><strong>${escapeHtml(event.type.replaceAll('_', ' '))}</strong><span>${escapeHtml(event.company_name)} · ${escapeHtml(event.severity)} severity · ${escapeHtml(event.status)}</span><small>${escapeHtml(new Date(event.created_at).toLocaleString())}${event.reviewed_by_email ? ` · Reviewed by ${escapeHtml(event.reviewed_by_email)}` : ''}</small>${event.review_note ? `<p>${escapeHtml(event.review_note)}</p>` : ''}</div>
+        ${event.status === 'open' || event.status === 'investigating' ? `<div class="fraud-actions"><button class="button button-outline button-small" data-fraud-status="${escapeHtml(event.id)}" data-next-status="investigating" type="button">Investigate</button><button class="button button-dark button-small" data-fraud-status="${escapeHtml(event.id)}" data-next-status="cleared" type="button">Clear</button><button class="button button-orange button-small" data-fraud-status="${escapeHtml(event.id)}" data-next-status="confirmed" type="button">Confirm</button></div>` : ''}
+      </article>`).join('')}</div>` : '<p class="muted">No suspicious events have been recorded.</p>'}
     </section>
     <section class="portal-section"><h3>Recent audit log</h3>
       ${auditLog.length ? `<div class="audit-list">${auditLog.slice(0, 40).map((entry) => `<div><strong>${escapeHtml(entry.action)}</strong><span>${escapeHtml(entry.actor_email ?? 'System')} · ${escapeHtml(entry.company_name ?? 'Network')}</span><small>${escapeHtml(new Date(entry.created_at).toLocaleString())} · ${escapeHtml(entry.entity_type)} ${escapeHtml(entry.entity_id ?? '')}</small></div>`).join('')}</div>` : '<p class="muted">Audit events will appear here as company and inventory activity occurs.</p>'}
@@ -499,6 +510,31 @@ document.addEventListener('click', async (event) => {
       const reviewNote = window.prompt(status === 'accepted' ? 'Acceptance note:' : 'Decline reason:', '');
       if (!reviewNote || reviewNote.trim().length < 3) {
         toast('A review note of at least 3 characters is required.', true);
+        return;
+      }
+      const fraudReview = event.target.closest('[data-fraud-status]');
+      if (fraudReview) {
+        const status = fraudReview.dataset.nextStatus;
+        const reviewNote = window.prompt(
+          status === 'confirmed'
+            ? 'Confirmation findings:'
+            : status === 'cleared'
+              ? 'Reason for clearing this event:'
+              : 'Investigation note:',
+          '',
+        );
+        if (!reviewNote || reviewNote.trim().length < 3) {
+          toast('A review note of at least 3 characters is required.', true);
+          return;
+        }
+        try {
+          await api(`/api/admin/fraud-events/${fraudReview.dataset.fraudStatus}/status`, {
+            method: 'PATCH',
+            body: JSON.stringify({ status, reviewNote }),
+          });
+          await openPortal();
+          toast(`Fraud event marked ${status}.`);
+        } catch (error) { toast(error.message, true); }
         return;
       }
       try {

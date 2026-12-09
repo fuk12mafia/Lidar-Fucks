@@ -732,3 +732,100 @@ test('property incidents are company-scoped and law lookup is limited to authori
     await new Promise((resolve) => partnerServer.close(resolve));
   }
 });
+
+test('possible duplicate tow submissions create a fraud review event without blocking the tow', async () => {
+  const sessionSecret = 'y'.repeat(32);
+  const companyId = 'c1100000-0000-4000-8000-000000000001';
+  const ownerId = 'd1100000-0000-4000-8000-000000000001';
+  const facilityId = 'e1100000-0000-4000-8000-000000000001';
+  const passwordHash = await hashPassword('correct horse battery staple');
+  let savedSessionHash;
+  let fraudCreated = false;
+  const pool = {
+    async query(sql, values = []) {
+      if (sql.includes('SELECT u.id, u.password_hash FROM users')) {
+        return { rows: [{ id: ownerId, password_hash: passwordHash }] };
+      }
+      if (sql.includes('INSERT INTO auth_sessions')) {
+        savedSessionHash = values[0];
+        return { rows: [] };
+      }
+      if (sql.includes('FROM auth_sessions s')) {
+        return savedSessionHash === values[0] ? {
+          rows: [{
+            id: ownerId,
+            company_id: companyId,
+            email: 'owner@example.com',
+            full_name: 'Owner',
+            role: 'company_owner',
+            active: true,
+            company_status: 'approved',
+            company_name: 'Operator',
+          }],
+        } : { rows: [] };
+      }
+      throw new Error(`Unexpected SQL in duplicate-tow test: ${sql}`);
+    },
+    async connect() {
+      return {
+        async query(sql, values = []) {
+          if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rowCount: 0, rows: [] };
+          if (sql.includes('SELECT id FROM storage_facilities')) {
+            return { rowCount: 1, rows: [{ id: facilityId }] };
+          }
+          if (sql.includes('FROM tow_events') && sql.includes('upper(license_plate)')) {
+            return { rowCount: 1, rows: [{ id: 'e2100000-0000-4000-8000-000000000001', tracking_number: 'WTF-AAAAAAAAAAAA' }] };
+          }
+          if (sql.includes('INSERT INTO tow_events')) {
+            return {
+              rowCount: 1,
+              rows: [{ id: 'e3100000-0000-4000-8000-000000000001', tracking_number: 'WTF-0123456789AB' }],
+            };
+          }
+          if (sql.includes('FROM missing_vehicle_alerts')) return { rowCount: 0, rows: [] };
+          if (sql.includes('INSERT INTO audit_log')) return { rowCount: 1, rows: [] };
+          if (sql.includes('INSERT INTO fraud_events')) {
+            fraudCreated = true;
+            assert.equal(values[0], companyId);
+            assert.match(values[2], /WTF-AAAAAAAAAAAA/);
+            return { rowCount: 1, rows: [] };
+          }
+          throw new Error(`Unexpected transactional SQL in duplicate-tow test: ${sql}`);
+        },
+        release() {},
+      };
+    },
+  };
+  const towServer = createServer(createApp({ pool, sessionSecret }));
+  await new Promise((resolve) => towServer.listen(0, '127.0.0.1', resolve));
+  const towUrl = `http://127.0.0.1:${towServer.address().port}`;
+  try {
+    const login = await fetch(`${towUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'owner@example.com', password: 'correct horse battery staple' }),
+    });
+    const cookie = login.headers.get('set-cookie').split(';')[0];
+    const submitted = await fetch(`${towUrl}/api/tows`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        facilityId,
+        licensePlate: 'TEST123',
+        registrationState: 'SC',
+        make: 'Test',
+        model: 'Vehicle',
+        county: 'Richland',
+        towDate: '2026-12-09',
+        reason: 'Unauthorized parking',
+        dailyRateCents: 2500,
+      }),
+    });
+    assert.equal(submitted.status, 201);
+    const body = await submitted.json();
+    assert.equal(body.fraudReview, 'duplicate_possible');
+    assert.equal(fraudCreated, true);
+  } finally {
+    await new Promise((resolve) => towServer.close(resolve));
+  }
+});

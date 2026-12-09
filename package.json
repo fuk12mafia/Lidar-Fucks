@@ -11,8 +11,12 @@
     "start": "node src/server.js",
     "db:migrate": "node scripts/migrate.js",
     "admin:create": "node scripts/create-admin.js",
+    "staging:up": "docker compose -f docker-compose.yml -f docker-compose.staging.yml up --build",
+    "staging:down": "docker compose -f docker-compose.yml -f docker-compose.staging.yml down",
+    "preflight:staging": "node scripts/preflight.js --staging",
+    "preflight:production": "node scripts/preflight.js --production",
     "test": "node --test",
-    "check": "node --check src/server.js && node --check src/app.js && node --check src/domain.js && node --check src/billing.js && node --check public/app.js && node --check public/sw.js && node --test"
+    "check": "node --check src/server.js && node --check src/app.js && node --check src/domain.js && node --check src/billing.js && node --check scripts/preflight.js && node --check public/app.js && node --check public/sw.js && node --test"
   },
   "dependencies": {
     "dotenv": "^16.6.1",

@@ -4,6 +4,7 @@ import multer from 'multer';
 import { rateLimit } from 'express-rate-limit';
 import { z } from 'zod';
 import { processStripeWebhook } from './billing.js';
+import { PostgresRateLimitStore } from './postgres-rate-limit-store.js';
 import {
   calculateStorageCharge,
   buildVehicleSearchQuery,
@@ -11,6 +12,8 @@ import {
   hashPassword,
   hashSessionToken,
   makeTrackingNumber,
+  makeClaimReference,
+  createPasswordResetToken,
   normalizePlate,
   normalizeVin,
   US_STATE_CODES,
@@ -93,6 +96,7 @@ export function createApp({
   const publicSearchLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     limit: 20,
+    store: new PostgresRateLimitStore(pool, 'public-search'),
     standardHeaders: 'draft-8',
     legacyHeaders: false,
     message: { error: 'Search limit reached. Try again later.' },
@@ -130,6 +134,20 @@ export function createApp({
     legacyHeaders: false,
     message: { error: 'Billing request limit reached. Try again later.' },
   });
+  const resetLimiter = rateLimit({
+    windowMs: 60 * 60 * 1000,
+    limit: 5,
+    standardHeaders: 'draft-8',
+    legacyHeaders: false,
+    message: { error: 'Password reset request limit reached. Try again later.' },
+  });
+  const claimLimiter = rateLimit({
+    windowMs: 60 * 60 * 1000,
+    limit: 8,
+    standardHeaders: 'draft-8',
+    legacyHeaders: false,
+    message: { error: 'Claim limit reached. Try again later.' },
+  });
 
   const billingConfigured = Boolean(stripe && stripeWebhookSecret && appBaseUrl);
   const checkoutPlans = ['professional', 'enterprise'].filter((plan) => Boolean(stripePriceIds[plan]));
@@ -140,6 +158,7 @@ export function createApp({
     try {
       const { rows } = await pool.query(
         `SELECT u.id, u.company_id, u.email, u.full_name, u.role, u.active,
+                u.partner_access_approved,
                 c.status AS company_status, c.legal_name AS company_name
          FROM auth_sessions s
          JOIN users u ON u.id = s.user_id
@@ -148,6 +167,10 @@ export function createApp({
         [hashSessionToken(token, sessionSecret)],
       );
       if (!rows[0]) return res.status(401).json({ error: 'Session expired. Sign in again.' });
+      if (['property_manager', 'law_enforcement'].includes(rows[0].role)
+        && !rows[0].partner_access_approved) {
+        return res.status(403).json({ error: 'Partner access is awaiting administrator review.' });
+      }
       req.user = rows[0];
       next();
     } catch (error) {
@@ -240,13 +263,18 @@ export function createApp({
     if (parsed.error) return sendValidationError(res, parsed.error);
     try {
       const { rows } = await pool.query(
-        `SELECT u.id, u.password_hash FROM users u WHERE u.email = $1 AND u.active = true`,
+        `SELECT u.id, u.password_hash, u.role, u.partner_access_approved
+         FROM users u WHERE u.email = $1 AND u.active = true`,
         [parsed.data.email],
       );
       const found = rows[0];
       const passwordHash = found?.password_hash ?? 'scrypt$00000000000000000000000000000000$' + '00'.repeat(64);
       const passwordMatches = await verifyPassword(parsed.data.password, passwordHash);
       if (!found || !passwordMatches) return res.status(401).json({ error: 'Email or password is incorrect.' });
+      if (['property_manager', 'law_enforcement'].includes(found.role)
+        && !found.partner_access_approved) {
+        return res.status(403).json({ error: 'Partner access is awaiting administrator review.' });
+      }
       const token = createSessionToken();
       await pool.query(
         `INSERT INTO auth_sessions (token_hash, user_id, expires_at)
@@ -279,6 +307,90 @@ export function createApp({
     }
   });
 
+  app.post('/api/auth/password-reset/request', resetLimiter, async (req, res, next) => {
+    const parsed = validate(z.object({ email: emailSchema }), req.body);
+    if (parsed.error) return sendValidationError(res, parsed.error);
+    try {
+      const { rows } = await pool.query(
+        `SELECT id, email FROM users WHERE email = $1 AND active = true`,
+        [parsed.data.email],
+      );
+      if (rows[0]) {
+        const token = createPasswordResetToken();
+        await pool.query(
+          `UPDATE password_reset_tokens SET used_at = now()
+           WHERE user_id = $1 AND used_at IS NULL`,
+          [rows[0].id],
+        );
+        await pool.query(
+          `INSERT INTO password_reset_tokens (user_id, token_hash, expires_at)
+           VALUES ($1, $2, now() + INTERVAL '30 minutes')`,
+          [rows[0].id, hashSessionToken(token, sessionSecret)],
+        );
+        if (smtp && appBaseUrl) {
+          const resetUrl = new URL(`/?reset=${encodeURIComponent(token)}`, appBaseUrl).toString();
+          await smtp.send({
+            to: rows[0].email,
+            subject: 'Reset your WTF Towed password',
+            text: `Use this secure link within 30 minutes:\n${resetUrl}\n\nIf you did not request this, ignore the message.`,
+          }).catch((error) => {
+            console.error('Unable to deliver password reset email:', error);
+          });
+        }
+      }
+      res.json({ message: 'If that account exists, password reset instructions may be sent.' });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post('/api/auth/password-reset/confirm', resetLimiter, async (req, res, next) => {
+    const parsed = validate(z.object({
+      token: z.string().trim().min(43).max(43),
+      password: passwordSchema,
+    }), req.body);
+    if (parsed.error) return sendValidationError(res, parsed.error);
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows } = await client.query(
+        `SELECT r.id, r.user_id
+         FROM password_reset_tokens r JOIN users u ON u.id = r.user_id
+         WHERE r.token_hash = $1 AND r.used_at IS NULL
+           AND r.expires_at > now() AND u.active = true
+         FOR UPDATE OF r`,
+        [hashSessionToken(parsed.data.token, sessionSecret)],
+      );
+      if (!rows[0]) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ error: 'This reset link is invalid or has expired.' });
+      }
+      const passwordHash = await hashPassword(parsed.data.password);
+      await client.query(
+        `UPDATE users SET password_hash = $1 WHERE id = $2`,
+        [passwordHash, rows[0].user_id],
+      );
+      await client.query(
+        `UPDATE password_reset_tokens SET used_at = now()
+         WHERE user_id = $1 AND used_at IS NULL`,
+        [rows[0].user_id],
+      );
+      await client.query('DELETE FROM auth_sessions WHERE user_id = $1', [rows[0].user_id]);
+      await client.query(
+        `INSERT INTO audit_log (actor_id, company_id, action, entity_type, entity_id)
+         VALUES ($1, NULL, 'password_reset.completed', 'user', $1::text)`,
+        [rows[0].user_id],
+      );
+      await client.query('COMMIT');
+      res.json({ message: 'Password updated. Sign in again on all devices.' });
+    } catch (error) {
+      await client.query('ROLLBACK');
+      next(error);
+    } finally {
+      client.release();
+    }
+  });
+
   app.get('/api/auth/me', requireUser, (req, res) => {
     res.json({
       user: {
@@ -291,6 +403,57 @@ export function createApp({
         companyStatus: req.user.company_status,
       },
     });
+  });
+
+  app.post('/api/auth/password/change', requireUser, async (req, res, next) => {
+    const parsed = validate(z.object({
+      currentPassword: z.string().min(1).max(128),
+      newPassword: passwordSchema,
+    }).refine((value) => value.currentPassword !== value.newPassword, {
+      message: 'New password must be different from the current password.',
+    }), req.body);
+    if (parsed.error) return sendValidationError(res, parsed.error);
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows } = await client.query(
+        `SELECT password_hash FROM users WHERE id = $1 AND active = true FOR UPDATE`,
+        [req.user.id],
+      );
+      if (!rows[0] || !await verifyPassword(parsed.data.currentPassword, rows[0].password_hash)) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ error: 'Current password is incorrect.' });
+      }
+      const passwordHash = await hashPassword(parsed.data.newPassword);
+      await client.query(
+        `UPDATE users SET password_hash = $1 WHERE id = $2`,
+        [passwordHash, req.user.id],
+      );
+      const token = req.headers.cookie?.match(/(?:^|;\s*)wtf_session=([^;]+)/)?.[1];
+      const activeTokenHash = token && /^[a-zA-Z0-9_-]{43}$/.test(token)
+        ? hashSessionToken(token, sessionSecret)
+        : null;
+      if (activeTokenHash) {
+        await client.query(
+          `DELETE FROM auth_sessions WHERE user_id = $1 AND token_hash <> $2`,
+          [req.user.id, activeTokenHash],
+        );
+      } else {
+        await client.query('DELETE FROM auth_sessions WHERE user_id = $1', [req.user.id]);
+      }
+      await client.query(
+        `INSERT INTO audit_log (actor_id, company_id, action, entity_type, entity_id)
+         VALUES ($1, $2, 'password.changed', 'user', $1::text)`,
+        [req.user.id, req.user.company_id],
+      );
+      await client.query('COMMIT');
+      res.json({ message: 'Password updated. Other active sessions were revoked.' });
+    } catch (error) {
+      await client.query('ROLLBACK');
+      next(error);
+    } finally {
+      client.release();
+    }
   });
 
   app.get('/api/billing/status', requireUser, allowRoles(...roleForCompany), async (req, res, next) => {
@@ -455,6 +618,75 @@ export function createApp({
     }
   });
 
+  app.post('/api/recovery-claims', claimLimiter, async (req, res, next) => {
+    const parsed = validate(z.object({
+      trackingNumber: z.string().trim().regex(/^WTF-[A-F0-9]{12}$/, 'Enter a valid WTF tracking number.'),
+      fullName: z.string().trim().min(2).max(120),
+      email: emailSchema,
+      phone: z.string().trim().min(7).max(30).optional().or(z.literal('')),
+      relationship: z.enum(['owner', 'co_owner', 'authorized_agent', 'family_member']),
+      ownershipAttestation: z.literal(true),
+      evidenceReference: z.string().trim().min(3).max(500).optional().or(z.literal('')),
+    }), req.body);
+    if (parsed.error) return sendValidationError(res, parsed.error);
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const tow = await client.query(
+        `SELECT t.id, t.company_id
+         FROM tow_events t JOIN companies c ON c.id = t.company_id
+         WHERE t.tracking_number = $1 AND c.status = 'approved'
+           AND t.release_status <> 'released'
+         FOR SHARE`,
+        [parsed.data.trackingNumber],
+      );
+      if (!tow.rowCount) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ error: 'An active vehicle record was not found for that tracking number.' });
+      }
+      const result = await client.query(
+        `INSERT INTO recovery_claims
+         (reference_number, tow_event_id, company_id, claimant_name, claimant_email,
+          claimant_phone, relationship, ownership_attestation, evidence_reference)
+         VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), $7, true, NULLIF($8, ''))
+         RETURNING id, reference_number, status, created_at`,
+        [
+          makeClaimReference(),
+          tow.rows[0].id,
+          tow.rows[0].company_id,
+          parsed.data.fullName,
+          parsed.data.email,
+          parsed.data.phone ?? '',
+          parsed.data.relationship,
+          parsed.data.evidenceReference ?? '',
+        ],
+      );
+      await client.query(
+        `INSERT INTO audit_log (company_id, action, entity_type, entity_id, details)
+         VALUES ($1, 'recovery_claim.submitted', 'recovery_claim', $2::text, $3)`,
+        [
+          tow.rows[0].company_id,
+          result.rows[0].id,
+          JSON.stringify({ trackingNumber: parsed.data.trackingNumber, relationship: parsed.data.relationship }),
+        ],
+      );
+      await client.query('COMMIT');
+      res.status(201).json({
+        claim: {
+          referenceNumber: result.rows[0].reference_number,
+          status: result.rows[0].status,
+          createdAt: result.rows[0].created_at,
+        },
+        message: 'Claim submitted. The towing company must verify ownership and supporting evidence before approval.',
+      });
+    } catch (error) {
+      await client.query('ROLLBACK');
+      next(error);
+    } finally {
+      client.release();
+    }
+  });
+
   app.get('/api/coverage', async (_req, res, next) => {
     try {
       const { rows } = await pool.query(
@@ -535,6 +767,27 @@ export function createApp({
   });
 
   app.get('/api/company/inventory', requireUser, allowRoles(...roleForCompany), async (req, res, next) => {
+    const parsed = validate(z.object({
+      limit: z.coerce.number().int().min(1).max(100).default(50),
+      beforeDate: z.string().date().optional(),
+      beforeId: z.string().uuid().optional(),
+    }).refine((value) => Boolean(value.beforeDate) === Boolean(value.beforeId), {
+      message: 'Both cursor values are required.',
+    }), req.query);
+    if (parsed.error) return sendValidationError(res, parsed.error);
+    const values = [req.user.company_id];
+    let driverFilter = '';
+    let cursorFilter = '';
+    if (req.user.role === 'driver') {
+      values.push(req.user.id);
+      driverFilter = ` AND t.created_by = $${values.length}`;
+    }
+    if (parsed.data.beforeDate && parsed.data.beforeId) {
+      values.push(parsed.data.beforeDate, parsed.data.beforeId);
+      cursorFilter = ` AND (t.tow_date, t.id) < ($${values.length - 1}::date, $${values.length}::uuid)`;
+    }
+    values.push(parsed.data.limit + 1);
+    const limitParameter = values.length;
     try {
       const { rows } = await pool.query(
         `SELECT t.id, t.tracking_number, t.license_plate, t.registration_state, t.vin,
@@ -545,15 +798,27 @@ export function createApp({
                           FROM tow_photos p WHERE p.tow_event_id = t.id AND p.company_id = t.company_id), '[]'::json) AS photos
          FROM tow_events t JOIN storage_facilities f
            ON f.id = t.facility_id AND f.company_id = t.company_id
-         WHERE t.company_id = $1 AND t.release_status <> 'released'
-         ORDER BY t.tow_date DESC LIMIT 250`,
-        [req.user.company_id],
+         WHERE t.company_id = $1 AND t.release_status <> 'released'${driverFilter}${cursorFilter}
+         ORDER BY t.tow_date DESC, t.id DESC LIMIT $${limitParameter}`,
+        values,
       );
-      const inventory = rows.map((row) => ({
+      const hasMore = rows.length > parsed.data.limit;
+      const page = rows.slice(0, parsed.data.limit);
+      const inventory = page.map((row) => ({
         ...row,
         estimatedStorageCents: calculateStorageCharge(row.storage_rate_cents, (Date.now() - new Date(row.tow_date).getTime()) / 86400000),
       }));
-      res.json({ inventory });
+      const lastItem = page.at(-1);
+      res.json({
+        inventory,
+        hasMore,
+        nextCursor: hasMore && lastItem
+          ? {
+            beforeDate: new Date(lastItem.tow_date).toISOString().slice(0, 10),
+            beforeId: lastItem.id,
+          }
+          : null,
+      });
     } catch (error) {
       next(error);
     }
@@ -577,8 +842,9 @@ export function createApp({
       try {
         await client.query('BEGIN');
         const event = await client.query(
-          'SELECT id FROM tow_events WHERE id = $1 AND company_id = $2',
-          [req.params.id, req.user.company_id],
+          `SELECT id FROM tow_events
+           WHERE id = $1 AND company_id = $2 AND ($3 <> 'driver' OR created_by = $4)`,
+          [req.params.id, req.user.company_id, req.user.role, req.user.id],
         );
         if (!event.rowCount) {
           await client.query('ROLLBACK');
@@ -615,8 +881,9 @@ export function createApp({
         `SELECT p.mime_type, p.image_data
          FROM tow_photos p JOIN tow_events t
            ON t.id = p.tow_event_id AND t.company_id = p.company_id
-         WHERE p.id = $1 AND p.tow_event_id = $2 AND p.company_id = $3`,
-        [req.params.photoId, req.params.id, req.user.company_id],
+         WHERE p.id = $1 AND p.tow_event_id = $2 AND p.company_id = $3
+           AND ($4 <> 'driver' OR t.created_by = $5)`,
+        [req.params.photoId, req.params.id, req.user.company_id, req.user.role, req.user.id],
       );
       if (!rows[0]) return res.status(404).json({ error: 'Photo not found.' });
       res.set({ 'Content-Type': rows[0].mime_type, 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' });
@@ -653,6 +920,24 @@ export function createApp({
         await client.query('ROLLBACK');
         return res.status(404).json({ error: 'Choose a storage facility belonging to your company.' });
       }
+      const duplicate = await client.query(
+        `SELECT id, tracking_number, tow_date
+         FROM tow_events
+         WHERE company_id = $1
+           AND release_status <> 'released'
+           AND upper(license_plate) = upper($2)
+           AND registration_state = $3
+           AND tow_date BETWEEN ($4::date - INTERVAL '30 days') AND ($4::date + INTERVAL '30 days')
+           AND ($5 = '' OR vin IS NOT NULL AND upper(vin) = upper($5))
+         ORDER BY tow_date DESC LIMIT 5`,
+        [
+          req.user.company_id,
+          normalizePlate(parsed.data.licensePlate),
+          parsed.data.registrationState,
+          parsed.data.towDate,
+          parsed.data.vin ? normalizeVin(parsed.data.vin) : '',
+        ],
+      );
       const trackingNumber = makeTrackingNumber();
       const result = await client.query(
         `INSERT INTO tow_events
@@ -693,11 +978,27 @@ export function createApp({
          VALUES ($1, $2, 'tow.created', 'tow_event', $3, $4)`,
         [req.user.id, req.user.company_id, result.rows[0].id, JSON.stringify({ trackingNumber })],
       );
+      if (duplicate.rowCount) {
+        await client.query(
+          `INSERT INTO fraud_events
+           (company_id, tow_event_id, type, severity, details)
+           VALUES ($1, $2, 'duplicate_tow_submission', 'high', $3)`,
+          [
+            req.user.company_id,
+            result.rows[0].id,
+            JSON.stringify({
+              existingTrackingNumbers: duplicate.rows.map((row) => row.tracking_number),
+              submittedTrackingNumber: trackingNumber,
+            }),
+          ],
+        );
+      }
       await client.query('COMMIT');
       res.status(201).json({
         tow: result.rows[0],
         alertMatches: matchingAlerts.rowCount,
         alertDelivery: matchingAlerts.rowCount ? 'queued' : 'none',
+        fraudReview: duplicate.rowCount ? 'duplicate_possible' : null,
       });
     } catch (error) {
       await client.query('ROLLBACK');
@@ -726,6 +1027,186 @@ export function createApp({
     }
   });
 
+  app.get('/api/company/recovery-claims', requireUser, allowRoles('company_owner', 'dispatcher'), requireApprovedCompany, async (req, res, next) => {
+    try {
+      const { rows } = await pool.query(
+        `SELECT c.id, c.reference_number, c.claimant_name, c.claimant_email, c.claimant_phone,
+                c.relationship, c.ownership_attestation, c.evidence_reference, c.status,
+                c.review_note, c.created_at, c.reviewed_at,
+                t.tracking_number, t.make, t.model, t.license_plate, t.registration_state
+         FROM recovery_claims c JOIN tow_events t ON t.id = c.tow_event_id
+         WHERE c.company_id = $1
+         ORDER BY c.created_at DESC LIMIT 250`,
+        [req.user.company_id],
+      );
+      res.json({ claims: rows });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.patch('/api/company/recovery-claims/:id/status', requireUser, allowRoles('company_owner', 'dispatcher'), requireApprovedCompany, async (req, res, next) => {
+    const claimId = z.string().uuid().safeParse(req.params.id);
+    if (!claimId.success) return sendValidationError(res, 'Choose a valid recovery claim.');
+    const parsed = validate(z.object({
+      status: z.enum(['needs_evidence', 'approved', 'rejected']),
+      reviewNote: z.string().trim().min(3).max(1000),
+    }), req.body);
+    if (parsed.error) return sendValidationError(res, parsed.error);
+    try {
+      const { rows } = await pool.query(
+        `UPDATE recovery_claims SET status = $1, review_note = $2, reviewed_by = $3,
+           reviewed_at = now()
+         WHERE id = $4 AND company_id = $5
+         RETURNING id, reference_number, status`,
+        [parsed.data.status, parsed.data.reviewNote, req.user.id, claimId.data, req.user.company_id],
+      );
+      if (!rows[0]) return res.status(404).json({ error: 'Recovery claim not found.' });
+      await audit(req.user, `recovery_claim.${parsed.data.status}`, 'recovery_claim', rows[0].id, {
+        referenceNumber: rows[0].reference_number,
+      });
+      res.json({ claim: rows[0] });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post('/api/property/incidents', requireUser, allowRoles('property_manager', 'company_owner', 'dispatcher'), requireApprovedCompany, async (req, res, next) => {
+    const parsed = validate(z.object({
+      propertyName: z.string().trim().min(2).max(120),
+      propertyAddress: z.string().trim().min(5).max(200),
+      licensePlate: z.string().trim().min(1).max(20),
+      registrationState: stateSchema,
+      vin: z.string().trim().min(5).max(30).optional().or(z.literal('')),
+      incidentDate: z.string().date(),
+      reason: z.string().trim().min(5).max(500),
+    }), req.body);
+    if (parsed.error) return sendValidationError(res, parsed.error);
+    try {
+      const { rows } = await pool.query(
+        `INSERT INTO property_tow_requests
+         (company_id, requested_by, property_name, property_address, license_plate,
+          registration_state, vin, incident_date, reason)
+         VALUES ($1, $2, $3, $4, $5, $6, NULLIF($7, ''), $8, $9)
+         RETURNING id, status, created_at`,
+        [
+          req.user.company_id,
+          req.user.id,
+          parsed.data.propertyName,
+          parsed.data.propertyAddress,
+          normalizePlate(parsed.data.licensePlate),
+          parsed.data.registrationState,
+          parsed.data.vin ? normalizeVin(parsed.data.vin) : '',
+          parsed.data.incidentDate,
+          parsed.data.reason,
+        ],
+      );
+      await audit(req.user, 'property_incident.submitted', 'property_tow_request', rows[0].id);
+      res.status(201).json({ incident: rows[0] });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.get('/api/property/incidents', requireUser, allowRoles('property_manager', 'company_owner', 'dispatcher'), requireApprovedCompany, async (req, res, next) => {
+    try {
+      const { rows } = await pool.query(
+        `SELECT p.id, p.property_name, p.property_address, p.license_plate,
+                p.registration_state, p.vin, p.incident_date, p.reason, p.status,
+                p.review_note, p.created_at, p.reviewed_at,
+                u.full_name AS requested_by_name
+         FROM property_tow_requests p
+         JOIN users u ON u.id = p.requested_by
+         WHERE p.company_id = $1
+           AND ($2 <> 'property_manager' OR p.requested_by = $3)
+         ORDER BY p.created_at DESC LIMIT 250`,
+        [req.user.company_id, req.user.role, req.user.id],
+      );
+      res.json({ incidents: rows });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.patch('/api/property/incidents/:id/status', requireUser, allowRoles('company_owner', 'dispatcher'), requireApprovedCompany, async (req, res, next) => {
+    const incidentId = z.string().uuid().safeParse(req.params.id);
+    if (!incidentId.success) return sendValidationError(res, 'Choose a valid property incident.');
+    const parsed = validate(z.object({
+      status: z.enum(['accepted', 'declined', 'completed']),
+      reviewNote: z.string().trim().min(3).max(1000),
+    }), req.body);
+    if (parsed.error) return sendValidationError(res, parsed.error);
+    try {
+      const { rows } = await pool.query(
+        `UPDATE property_tow_requests SET status = $1, review_note = $2,
+           reviewed_by = $3, reviewed_at = now()
+         WHERE id = $4 AND company_id = $5
+         RETURNING id, property_name, status`,
+        [parsed.data.status, parsed.data.reviewNote, req.user.id, incidentId.data, req.user.company_id],
+      );
+      if (!rows[0]) return res.status(404).json({ error: 'Property incident not found.' });
+      await audit(req.user, `property_incident.${parsed.data.status}`, 'property_tow_request', rows[0].id);
+      res.json({ incident: rows[0] });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post('/api/law-enforcement/lookup', requireUser, allowRoles('law_enforcement', 'company_owner', 'dispatcher'), requireApprovedCompany, async (req, res, next) => {
+    const parsed = validate(z.object({
+      trackingNumber: z.string().trim().regex(/^WTF-[A-F0-9]{12}$/).optional(),
+      licensePlate: z.string().trim().min(1).max(20).optional(),
+      registrationState: stateSchema.optional(),
+      vin: z.string().trim().min(5).max(30).optional(),
+    }).refine((value) =>
+      value.trackingNumber || (value.licensePlate && value.registrationState) || value.vin,
+      { message: 'Enter a tracking number, plate and state, or VIN.' },
+    ), req.body);
+    if (parsed.error) return sendValidationError(res, parsed.error);
+    const values = [req.user.company_id];
+    const filters = [];
+    if (parsed.data.trackingNumber) {
+      values.push(parsed.data.trackingNumber);
+      filters.push(`t.tracking_number = $${values.length}`);
+    }
+    if (parsed.data.licensePlate) {
+      values.push(normalizePlate(parsed.data.licensePlate));
+      filters.push(`upper(t.license_plate) = upper($${values.length})`);
+      values.push(parsed.data.registrationState);
+      filters.push(`t.registration_state = $${values.length}`);
+    }
+    if (parsed.data.vin) {
+      values.push(normalizeVin(parsed.data.vin));
+      filters.push(`upper(t.vin) = upper($${values.length})`);
+    }
+    try {
+      const { rows } = await pool.query(
+        `SELECT t.id, t.tracking_number, t.license_plate, t.registration_state, t.vin,
+                t.make, t.model, t.vehicle_color, t.vehicle_year, t.tow_date, t.reason,
+                t.release_status, f.name AS facility_name, f.address AS facility_address,
+                f.city AS facility_city, f.state_code AS facility_state, f.postal_code,
+                f.public_phone AS facility_phone
+         FROM tow_events t JOIN storage_facilities f
+           ON f.id = t.facility_id AND f.company_id = t.company_id
+         WHERE t.company_id = $1 AND ${filters.join(' AND ')}
+         ORDER BY t.tow_date DESC LIMIT 25`,
+        values,
+      );
+      await audit(req.user, 'law_enforcement.lookup', 'tow_event', null, {
+        matchedCount: rows.length,
+        lookupType: parsed.data.trackingNumber ? 'tracking' : parsed.data.vin ? 'vin' : 'plate',
+      });
+      res.json({
+        records: rows.map((row) => ({
+          ...row,
+          authorizationNotice: 'Use is restricted to authorized law-enforcement purpose. Verify identity and agency authority outside this system.',
+        })),
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
   app.post('/api/company/users', requireUser, allowRoles('company_owner'), requireApprovedCompany, async (req, res, next) => {
     const parsed = validate(z.object({
       fullName: z.string().trim().min(2).max(120),
@@ -737,11 +1218,23 @@ export function createApp({
     try {
       const passwordHash = await hashPassword(parsed.data.password);
       const { rows } = await pool.query(
-        `INSERT INTO users (company_id, email, password_hash, full_name, role)
-         VALUES ($1, $2, $3, $4, $5) RETURNING id, email, full_name, role`,
-        [req.user.company_id, parsed.data.email, passwordHash, parsed.data.fullName, parsed.data.role],
+        `INSERT INTO users
+           (company_id, email, password_hash, full_name, role, partner_access_approved)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         RETURNING id, email, full_name, role, partner_access_approved`,
+        [
+          req.user.company_id,
+          parsed.data.email,
+          passwordHash,
+          parsed.data.fullName,
+          parsed.data.role,
+          !['property_manager', 'law_enforcement'].includes(parsed.data.role),
+        ],
       );
-      await audit(req.user, 'user.created', 'user', rows[0].id, { role: rows[0].role });
+      await audit(req.user, 'user.created', 'user', rows[0].id, {
+        role: rows[0].role,
+        partnerAccessApproved: rows[0].partner_access_approved,
+      });
       res.status(201).json({ user: rows[0] });
     } catch (error) {
       if (error.code === '23505') return res.status(409).json({ error: 'An account already uses that email address.' });
@@ -752,7 +1245,8 @@ export function createApp({
   app.get('/api/company/users', requireUser, allowRoles('company_owner'), requireApprovedCompany, async (req, res, next) => {
     try {
       const { rows } = await pool.query(
-        `SELECT id, full_name, email, role, active, created_at
+        `SELECT id, full_name, email, role, active, created_at,
+                partner_access_approved, partner_access_reviewed_at, partner_access_review_note
          FROM users
          WHERE company_id = $1 AND role <> 'company_owner'
          ORDER BY created_at`,
@@ -824,6 +1318,66 @@ export function createApp({
     }
   });
 
+  app.get('/api/admin/partner-access', requireUser, allowRoles('administrator'), async (_req, res, next) => {
+    try {
+      const { rows } = await pool.query(
+        `SELECT u.id, u.full_name, u.email, u.role, u.partner_access_approved,
+                u.partner_access_reviewed_at, u.partner_access_review_note, u.created_at,
+                c.id AS company_id, c.legal_name AS company_name
+         FROM users u
+         JOIN companies c ON c.id = u.company_id
+         WHERE u.role IN ('property_manager', 'law_enforcement')
+         ORDER BY u.partner_access_approved ASC, u.created_at DESC`,
+      );
+      res.json({ partnerAccounts: rows });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.patch('/api/admin/partner-access/:id', requireUser, allowRoles('administrator'), async (req, res, next) => {
+    const userId = z.string().uuid().safeParse(req.params.id);
+    if (!userId.success) return sendValidationError(res, 'Choose a valid partner account.');
+    const parsed = validate(z.object({
+      approved: z.boolean(),
+      reviewNote: z.string().trim().min(3).max(500),
+    }), req.body);
+    if (parsed.error) return sendValidationError(res, parsed.error);
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows } = await client.query(
+        `UPDATE users SET partner_access_approved = $1, partner_access_reviewed_at = now(),
+           partner_access_reviewed_by = $2, partner_access_review_note = $3
+         WHERE id = $4 AND role IN ('property_manager', 'law_enforcement')
+         RETURNING id, company_id, role, partner_access_approved`,
+        [parsed.data.approved, req.user.id, parsed.data.reviewNote, userId.data],
+      );
+      if (!rows[0]) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ error: 'Partner account not found.' });
+      }
+      await client.query('DELETE FROM auth_sessions WHERE user_id = $1', [userId.data]);
+      await client.query(
+        `INSERT INTO audit_log (actor_id, company_id, action, entity_type, entity_id, details)
+         VALUES ($1, $2, 'partner_access.reviewed', 'user', $3, $4)`,
+        [
+          req.user.id,
+          rows[0].company_id,
+          rows[0].id,
+          JSON.stringify({ role: rows[0].role, approved: parsed.data.approved, reviewNote: parsed.data.reviewNote }),
+        ],
+      );
+      await client.query('COMMIT');
+      res.json({ partnerAccount: rows[0] });
+    } catch (error) {
+      await client.query('ROLLBACK');
+      next(error);
+    } finally {
+      client.release();
+    }
+  });
+
   app.patch('/api/admin/companies/:id/review', requireUser, allowRoles('administrator'), async (req, res, next) => {
     const parsed = validate(z.object({
       status: z.enum(['approved', 'rejected', 'suspended']),
@@ -867,6 +1421,110 @@ export function createApp({
          FROM alert_notifications GROUP BY status ORDER BY status`,
       );
       res.json({ deliveryQueue: rows });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.get('/api/admin/fraud-events', requireUser, allowRoles('administrator'), async (_req, res, next) => {
+    try {
+      const { rows } = await pool.query(
+        `SELECT f.id, f.type, f.severity, f.status, f.details, f.review_note,
+                f.created_at, f.reviewed_at, f.tow_event_id,
+                c.legal_name AS company_name, u.email AS reviewed_by_email
+         FROM fraud_events f
+         JOIN companies c ON c.id = f.company_id
+         LEFT JOIN users u ON u.id = f.reviewed_by
+         ORDER BY
+           CASE f.severity WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END,
+           f.created_at DESC LIMIT 250`,
+      );
+      res.json({ fraudEvents: rows });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.patch('/api/admin/fraud-events/:id/status', requireUser, allowRoles('administrator'), async (req, res, next) => {
+    const eventId = z.string().uuid().safeParse(req.params.id);
+    if (!eventId.success) return sendValidationError(res, 'Choose a valid fraud event.');
+    const parsed = validate(z.object({
+      status: z.enum(['investigating', 'cleared', 'confirmed']),
+      reviewNote: z.string().trim().min(3).max(1000),
+    }), req.body);
+    if (parsed.error) return sendValidationError(res, parsed.error);
+    try {
+      const { rows } = await pool.query(
+        `UPDATE fraud_events SET status = $1, review_note = $2, reviewed_by = $3,
+           reviewed_at = now()
+         WHERE id = $4
+         RETURNING id, type, status`,
+        [parsed.data.status, parsed.data.reviewNote, req.user.id, eventId.data],
+      );
+      if (!rows[0]) return res.status(404).json({ error: 'Fraud event not found.' });
+      await audit(req.user, `fraud_event.${parsed.data.status}`, 'fraud_event', rows[0].id, {
+        type: rows[0].type,
+      });
+      res.json({ fraudEvent: rows[0] });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.get('/api/admin/reporting', requireUser, allowRoles('administrator'), async (_req, res, next) => {
+    try {
+      const [companies, tows, claims, incidents, fraud] = await Promise.all([
+        pool.query(`SELECT status, COUNT(*)::int AS count FROM companies GROUP BY status ORDER BY status`),
+        pool.query(`SELECT COUNT(*)::int AS total,
+                           COUNT(*) FILTER (WHERE tow_date >= current_date - INTERVAL '30 days')::int AS last_30_days,
+                           COUNT(*) FILTER (WHERE release_status = 'released')::int AS released
+                    FROM tow_events`),
+        pool.query(`SELECT status, COUNT(*)::int AS count FROM recovery_claims GROUP BY status ORDER BY status`),
+        pool.query(`SELECT status, COUNT(*)::int AS count FROM property_tow_requests GROUP BY status ORDER BY status`),
+        pool.query(`SELECT status, COUNT(*)::int AS count FROM fraud_events GROUP BY status ORDER BY status`),
+      ]);
+      res.json({
+        reporting: {
+          companiesByStatus: companies.rows,
+          tows: tows.rows[0],
+          claimsByStatus: claims.rows,
+          propertyIncidentsByStatus: incidents.rows,
+          fraudByStatus: fraud.rows,
+          generatedAt: new Date().toISOString(),
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.get('/api/admin/reporting.csv', requireUser, allowRoles('administrator'), async (_req, res, next) => {
+    try {
+      const [companies, tows, claims, incidents, fraud] = await Promise.all([
+        pool.query(`SELECT status, COUNT(*)::int AS count FROM companies GROUP BY status ORDER BY status`),
+        pool.query(`SELECT COUNT(*)::int AS total,
+                           COUNT(*) FILTER (WHERE tow_date >= current_date - INTERVAL '30 days')::int AS last_30_days,
+                           COUNT(*) FILTER (WHERE release_status = 'released')::int AS released
+                    FROM tow_events`),
+        pool.query(`SELECT status, COUNT(*)::int AS count FROM recovery_claims GROUP BY status ORDER BY status`),
+        pool.query(`SELECT status, COUNT(*)::int AS count FROM property_tow_requests GROUP BY status ORDER BY status`),
+        pool.query(`SELECT status, COUNT(*)::int AS count FROM fraud_events GROUP BY status ORDER BY status`),
+      ]);
+      const rows = [['category', 'status', 'count']];
+      for (const row of companies.rows) rows.push(['companies', row.status, row.count]);
+      rows.push(['tows', 'total', tows.rows[0].total]);
+      rows.push(['tows', 'last_30_days', tows.rows[0].last_30_days]);
+      rows.push(['tows', 'released', tows.rows[0].released]);
+      for (const row of claims.rows) rows.push(['recovery_claims', row.status, row.count]);
+      for (const row of incidents.rows) rows.push(['property_incidents', row.status, row.count]);
+      for (const row of fraud.rows) rows.push(['fraud_events', row.status, row.count]);
+      const csv = rows.map((row) => row.map((value) => `"${String(value).replaceAll('"', '""')}"`).join(',')).join('\r\n');
+      res.set({
+        'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Disposition': 'attachment; filename="wtf-towed-network-report.csv"',
+        'Cache-Control': 'private, no-store',
+      });
+      res.send(csv);
     } catch (error) {
       next(error);
     }

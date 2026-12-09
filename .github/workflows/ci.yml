@@ -1,0 +1,93 @@
+name: WTF Towed CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: wtftowed
+          POSTGRES_USER: wtftowed
+          POSTGRES_PASSWORD: ci-postgres-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U wtftowed -d wtftowed"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    env:
+      DATABASE_URL: postgres://wtftowed:ci-postgres-password@127.0.0.1:5432/wtftowed
+      PGSSL: "false"
+      SESSION_SECRET: ci-session-secret-at-least-32-characters
+      NODE_ENV: test
+      PORT: 3000
+      APP_BASE_URL: http://127.0.0.1:3000
+      TEST_DATA_ALLOWED: "false"
+      ADMIN_EMAIL: ci-admin@example.com
+      ADMIN_PASSWORD: ci-admin-password-14
+      ADMIN_NAME: CI Administrator
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run checks
+        run: npm run check
+
+      - name: Audit dependencies
+        run: npm audit --omit=dev
+
+      - name: Apply database migrations
+        run: npm run db:migrate
+
+      - name: Create test administrator
+        run: npm run admin:create
+
+      - name: Start application
+        run: |
+          npm start > app.log 2>&1 &
+          echo $! > app.pid
+
+      - name: Smoke test database and public endpoints
+        run: |
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:3000/api/health >/tmp/wtf-health.json; then
+              break
+            fi
+            sleep 1
+          done
+          curl --fail --silent http://127.0.0.1:3000/api/health
+          curl --fail --silent http://127.0.0.1:3000/api/coverage
+
+      - name: Stop application
+        if: always()
+        run: |
+          if [ -f app.pid ]; then kill "$(cat app.pid)" || true; fi
+
+      - name: Upload application log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wtf-towed-app-log
+          path: app.log
+          if-no-files-found: ignore

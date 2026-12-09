@@ -57,7 +57,24 @@ function statesSelect(name, initial = '') {
 
 function showAuth(mode = 'login') {
   const content = $('#auth-content');
-  if (mode === 'register') {
+  if (mode === 'forgot') {
+    content.innerHTML = `
+      <p class="eyebrow">ACCOUNT RECOVERY</p><h2>Reset password.</h2>
+      <p class="muted">Enter your account email. We do not reveal whether an account exists.</p>
+      <form class="stack-form" data-form="password-reset-request">
+        <label>Email<input name="email" type="email" autocomplete="email" required></label>
+        <button class="button button-orange" type="submit">Send reset instructions</button>
+      </form>
+      <p class="form-hint"><button class="inline-link" type="button" data-auth-mode="login">Back to sign in</button></p>`;
+  } else if (mode === 'reset') {
+    content.innerHTML = `
+      <p class="eyebrow">SECURE ACCOUNT RESET</p><h2>Choose a new password.</h2>
+      <form class="stack-form" data-form="password-reset-confirm">
+        <input type="hidden" name="token" value="${escapeHtml(new URLSearchParams(location.search).get('reset') ?? '')}">
+        <label>New password (12+ characters)<input name="password" type="password" minlength="12" maxlength="128" autocomplete="new-password" required></label>
+        <button class="button button-orange" type="submit">Update password</button>
+      </form>`;
+  } else if (mode === 'register') {
     content.innerHTML = `
       <p class="eyebrow">JOIN THE NETWORK</p><h2>Register your company.</h2>
       <p class="muted">Applications are reviewed before your company or inventory can appear publicly.</p>
@@ -80,8 +97,34 @@ function showAuth(mode = 'login') {
         <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
         <button class="button button-orange" type="submit">Sign in <span aria-hidden="true">→</span></button>
       </form>
+      <p class="form-hint"><button class="inline-link" type="button" data-auth-mode="forgot">Forgot password?</button></p>
       <p class="form-hint">New towing company? <button class="inline-link" type="button" data-open="register">Apply for access</button></p>`;
   }
+  openDialog($('#auth-dialog'));
+}
+
+function showRecoveryClaim(trackingNumber) {
+  $('#auth-content').innerHTML = `
+    <p class="eyebrow">VEHICLE RECOVERY CLAIM</p>
+    <h2>Start ownership review.</h2>
+    <p class="muted">This submits an attestation to the towing company. It does not prove ownership or authorize pickup or payment.</p>
+    <form class="stack-form" data-form="recovery-claim">
+      <label>WTF tracking number<input name="trackingNumber" value="${escapeHtml(trackingNumber)}" readonly></label>
+      <label>Claimant full name<input name="fullName" autocomplete="name" required maxlength="120"></label>
+      <label>Contact email<input name="email" type="email" autocomplete="email" required></label>
+      <label>Contact phone (optional)<input name="phone" type="tel" autocomplete="tel"></label>
+      <label>Your relationship to vehicle
+        <select name="relationship" required>
+          <option value="owner">Registered owner</option>
+          <option value="co_owner">Co-owner</option>
+          <option value="authorized_agent">Authorized agent</option>
+          <option value="family_member">Family member</option>
+        </select>
+      </label>
+      <label>Ownership evidence reference (optional)<input name="evidenceReference" maxlength="500" placeholder="Registration, title, or company case reference"></label>
+      <label class="attestation"><input name="ownershipAttestation" type="checkbox" value="true" required> I attest that I am authorized to claim this vehicle and will provide requested evidence.</label>
+      <button class="button button-orange" type="submit">Submit claim for review</button>
+    </form>`;
   openDialog($('#auth-dialog'));
 }
 
@@ -91,6 +134,26 @@ function formatStatus(status) {
     ready_for_pickup: 'Ready for pickup',
     released: 'Released',
   })[status] ?? status;
+}
+
+function renderInventoryItem(item, user) {
+  const canDispatch = ['company_owner', 'dispatcher'].includes(user.role);
+  const canSubmitTow = ['company_owner', 'dispatcher', 'driver'].includes(user.role);
+  return `<article class="inventory-record">
+    <div class="inventory-item">
+      <div><strong>${escapeHtml(item.license_plate)} · ${escapeHtml(item.registration_state)}</strong><span>${escapeHtml([item.vehicle_year, item.vehicle_color, item.make, item.model].filter(Boolean).join(' '))}</span><small>${escapeHtml(item.tracking_number)} · ${escapeHtml(item.facility_name)} · ${escapeHtml(item.county_name)} County</small></div>
+      <div class="inventory-controls"><span class="status-chip">${escapeHtml(formatStatus(item.release_status))}</span><span>Est. storage: $${(item.estimatedStorageCents / 100).toFixed(2)}</span>
+        ${canDispatch ? `<select aria-label="Update vehicle release status" data-status-for="${escapeHtml(item.id)}"><option value="awaiting_payment" ${item.release_status === 'awaiting_payment' ? 'selected' : ''}>Awaiting payment</option><option value="ready_for_pickup" ${item.release_status === 'ready_for_pickup' ? 'selected' : ''}>Ready for pickup</option><option value="released">Released</option></select>` : ''}
+      </div>
+    </div>
+    <details class="photo-disclosure"><summary>Photos · ${item.photos.length}</summary>
+      ${canSubmitTow ? `<form class="photo-form" data-form="photos" data-tow-id="${escapeHtml(item.id)}">
+        <label>Add vehicle photos<input name="photos" type="file" accept="image/jpeg,image/png,image/webp" multiple required></label>
+        <button class="button button-dark button-small" type="submit">Upload photos</button>
+      </form>` : ''}
+      ${item.photos.length ? `<div class="photo-grid">${item.photos.map((photo) => `<a href="/api/tows/${escapeHtml(item.id)}/photos/${escapeHtml(photo.id)}" target="_blank" rel="noopener"><img src="/api/tows/${escapeHtml(item.id)}/photos/${escapeHtml(photo.id)}" alt="Tow vehicle record photo" loading="lazy"></a>`).join('')}</div>` : ''}
+    </details>
+  </article>`;
 }
 
 function showSearchResults(data) {
@@ -118,6 +181,7 @@ function showSearchResults(data) {
         <div class="result-details"><span><small>REPORTED</small>${escapeHtml(new Date(record.towDate).toLocaleDateString())}</span><span><small>PICKUP AREA</small>${escapeHtml(record.pickupArea)}</span></div>
         <div class="result-company"><div><small>CONTACT THE TOWING COMPANY</small><strong>${escapeHtml(record.company.name)}</strong></div><a class="button button-small button-orange" href="tel:${escapeHtml(record.company.phone)}">${escapeHtml(record.company.phone)}</a></div>
         <p class="recovery-note">Call the company to verify ownership, confirm release requirements, and arrange pickup. Payment is handled directly with the towing company.</p>
+        <button class="button button-dark button-small recovery-claim-button" type="button" data-recovery-tracking="${escapeHtml(record.trackingNumber)}">Start recovery claim</button>
       </article>`).join('')}</div>
       <p class="search-disclaimer">No plate, VIN, facility address, or exact vehicle location is shown in public results.</p>`;
 }
@@ -171,6 +235,9 @@ async function loadCoverage() {
       const filterState = () => {
         coverageFilter = coverageFilter === state ? null : state;
         loadCoverage();
+        if (new URLSearchParams(location.search).get('reset')) {
+          showAuth('reset');
+        }
       };
       marker.addEventListener('click', filterState);
       marker.addEventListener('keydown', (event) => {
@@ -200,10 +267,11 @@ function renderCoverageRows(data) {
     <div class="coverage-row"><span><strong>${escapeHtml(area.county_name)} County</strong><small>${escapeHtml(area.state_code)}</small></span><span>${escapeHtml(area.company_name)}</span></div>`).join('');
 }
 
-function companyPortalHtml(company, facilities, inventory, billing, members, user) {
+function companyPortalHtml(company, facilities, inventoryPage, billing, members, claims, incidents, user) {
   const isPending = company?.status !== 'approved';
   const canDispatch = ['company_owner', 'dispatcher'].includes(user.role);
   const canSubmitTow = ['company_owner', 'dispatcher', 'driver'].includes(user.role);
+  const inventory = inventoryPage.inventory;
   const membership = billing.membership;
   const tierNames = { free: 'Free', professional: 'Professional', enterprise: 'Enterprise' };
   const paidPlan = ['professional', 'enterprise'].includes(membership.membership_tier);
@@ -212,10 +280,57 @@ function companyPortalHtml(company, facilities, inventory, billing, members, use
       <button class="button button-outline" data-action="logout" type="button">Sign out</button></div>
     ${isPending ? `<div class="notice notice-warn"><strong>Application ${escapeHtml(company?.status ?? 'not available')}</strong><p>${escapeHtml(company?.review_note || 'You can sign in to check status. Inventory, facilities, and public search listings are enabled after administrator approval.')}</p></div>` : ''}
     <div class="portal-stats"><div><span>COMPANY STATUS</span><strong>${escapeHtml(company?.status ?? '—')}</strong></div><div><span>STORAGE FACILITIES</span><strong>${company?.facility_count ?? 0}</strong></div><div><span>ACTIVE INVENTORY</span><strong>${company?.inventory_count ?? 0}</strong></div></div>
+    <section class="portal-section"><h3>Account security</h3><form class="compact-form" data-form="password-change">
+      <label>Current password<input name="currentPassword" type="password" autocomplete="current-password" required></label>
+      <label>New password (12+ characters)<input name="newPassword" type="password" minlength="12" maxlength="128" autocomplete="new-password" required></label>
+      <button class="button button-dark" type="submit">Change password</button>
+    </form></section>
+    ${['company_owner', 'dispatcher'].includes(user.role) ? `<section class="portal-section"><div class="section-title-row"><h3>Recovery claims</h3><span class="privacy-note">${claims.length} claims</span></div>
+      ${claims.length ? `<div class="claim-list">${claims.map((claim) => `<article class="claim-record">
+        <div><strong>${escapeHtml(claim.reference_number)}</strong><span>${escapeHtml(claim.claimant_name)} · ${escapeHtml(claim.claimant_email)}${claim.claimant_phone ? ` · ${escapeHtml(claim.claimant_phone)}` : ''}</span>
+          <small>${escapeHtml(claim.relationship.replaceAll('_', ' '))} · ${escapeHtml(claim.tracking_number)} · ${escapeHtml([claim.make, claim.model].filter(Boolean).join(' '))}</small>
+          ${claim.evidence_reference ? `<p>Evidence reference: ${escapeHtml(claim.evidence_reference)}</p>` : ''}
+          ${claim.review_note ? `<p>Review: ${escapeHtml(claim.review_note)}</p>` : ''}
+        </div>
+        <div class="claim-actions"><span class="status-chip">${escapeHtml(claim.status.replaceAll('_', ' '))}</span>
+          ${claim.status === 'submitted' || claim.status === 'needs_evidence' ? `
+            <button class="button button-dark button-small" data-claim-status="${escapeHtml(claim.id)}" data-next-status="needs_evidence" type="button">Request evidence</button>
+            <button class="button button-orange button-small" data-claim-status="${escapeHtml(claim.id)}" data-next-status="approved" type="button">Approve claim</button>
+            <button class="button button-outline button-small" data-claim-status="${escapeHtml(claim.id)}" data-next-status="rejected" type="button">Reject</button>` : ''}
+        </div>
+      </article>`).join('')}</div>` : '<p class="muted">No recovery claims have been submitted.</p>'}
+    </section>` : ''}
+    ${['property_manager', 'company_owner', 'dispatcher'].includes(user.role) ? `<section class="portal-section"><div class="section-title-row"><h3>Property tow incidents</h3><span class="privacy-note">${incidents.length} incidents</span></div>
+      ${['property_manager', 'company_owner', 'dispatcher'].includes(user.role) ? `<form class="compact-form" data-form="property-incident">
+        <label>Property name<input name="propertyName" required></label>
+        <label>Property address<input name="propertyAddress" required></label>
+        <label>License plate<input name="licensePlate" required></label>
+        <label>Registration state${statesSelect('registrationState')}</label>
+        <label>VIN (optional)<input name="vin"></label>
+        <label>Incident date<input name="incidentDate" type="date" required></label>
+        <label>Reason for tow<input name="reason" minlength="5" required></label>
+        <button class="button button-dark" type="submit">Submit incident</button>
+      </form>` : ''}
+      ${incidents.length ? `<div class="incident-list">${incidents.map((incident) => `<article class="incident-record">
+        <div><strong>${escapeHtml(incident.property_name)}</strong><span>${escapeHtml(incident.property_address)} · ${escapeHtml(incident.license_plate)} ${escapeHtml(incident.registration_state)}</span><small>${escapeHtml(incident.incident_date)} · ${escapeHtml(incident.reason)}</small><p>${escapeHtml(incident.status.replaceAll('_', ' '))}${incident.review_note ? ` · ${escapeHtml(incident.review_note)}` : ''}</p></div>
+        ${['company_owner', 'dispatcher'].includes(user.role) && incident.status === 'submitted' ? `<div class="incident-actions"><button class="button button-orange button-small" data-property-status="${escapeHtml(incident.id)}" data-next-status="accepted" type="button">Accept</button><button class="button button-outline button-small" data-property-status="${escapeHtml(incident.id)}" data-next-status="declined" type="button">Decline</button></div>` : ''}
+      </article>`).join('')}</div>` : '<p class="muted">No property incidents are recorded.</p>'}
+    </section>` : ''}
+    ${['law_enforcement', 'company_owner', 'dispatcher'].includes(user.role) ? `<section class="portal-section"><h3>Law-enforcement lookup</h3>
+      <p class="form-hint">Authorized agency purpose only. Lookup activity is recorded in the company audit log.</p>
+      <form class="compact-form" data-form="law-lookup">
+        <label>Tracking number<input name="trackingNumber" placeholder="WTF-..."></label>
+        <label>License plate<input name="licensePlate"></label>
+        <label>Registration state${statesSelect('registrationState')}</label>
+        <label>VIN<input name="vin"></label>
+        <button class="button button-dark" type="submit">Lookup vehicle</button>
+      </form>
+      <div id="law-lookup-results"></div>
+    </section>` : ''}
     ${user.role === 'company_owner' && !isPending ? `<section class="portal-section">
       <div class="section-title-row"><h3>Team access</h3><span class="privacy-note">${members.length} team members</span></div>
       ${members.length ? `<div class="team-list">${members.map((member) => `<article class="team-member">
-        <div><strong>${escapeHtml(member.full_name)}</strong><span>${escapeHtml(member.email)}</span><small>${escapeHtml(member.role.replaceAll('_', ' '))} · ${escapeHtml(member.active ? 'Active' : 'Deactivated')}</small></div>
+        <div><strong>${escapeHtml(member.full_name)}</strong><span>${escapeHtml(member.email)}</span><small>${escapeHtml(member.role.replaceAll('_', ' '))} · ${escapeHtml(member.active ? 'Active' : 'Deactivated')}${['property_manager', 'law_enforcement'].includes(member.role) ? ` · ${member.partner_access_approved ? 'Partner access approved' : 'Awaiting administrator review'}` : ''}</small></div>
         <button class="button ${member.active ? 'button-outline' : 'button-dark'} button-small" data-user-active="${escapeHtml(member.id)}" data-next-active="${member.active ? 'false' : 'true'}" type="button">${member.active ? 'Deactivate' : 'Reactivate'}</button>
       </article>`).join('')}</div>` : '<p class="muted">No team members yet.</p>'}
       <h3>Add a team member</h3><form class="compact-form" data-form="add-user">
@@ -259,19 +374,8 @@ function companyPortalHtml(company, facilities, inventory, billing, members, use
         <button class="button button-orange" type="submit">Create tow record</button></form>` : '<p class="muted">Ask an owner or dispatcher to add a storage facility before submitting a tow.</p>'}
     </section>` : ''}
     <section class="portal-section"><div class="section-title-row"><h3>Vehicle inventory</h3><span class="privacy-note">Visible to your company only</span></div>
-      ${inventory.length ? `<div class="inventory-list">${inventory.map((item) => `<article class="inventory-item">
-        <div><strong>${escapeHtml(item.license_plate)} · ${escapeHtml(item.registration_state)}</strong><span>${escapeHtml([item.vehicle_year, item.vehicle_color, item.make, item.model].filter(Boolean).join(' '))}</span><small>${escapeHtml(item.tracking_number)} · ${escapeHtml(item.facility_name)} · ${escapeHtml(item.county_name)} County</small></div>
-        <div class="inventory-controls"><span class="status-chip">${escapeHtml(formatStatus(item.release_status))}</span><span>Est. storage: $${(item.estimatedStorageCents / 100).toFixed(2)}</span>
-          ${canDispatch ? `<select aria-label="Update vehicle release status" data-status-for="${escapeHtml(item.id)}"><option value="awaiting_payment" ${item.release_status === 'awaiting_payment' ? 'selected' : ''}>Awaiting payment</option><option value="ready_for_pickup" ${item.release_status === 'ready_for_pickup' ? 'selected' : ''}>Ready for pickup</option><option value="released">Released</option></select>` : ''}
-        </div></article>`).join('')}</div>` : '<p class="muted">No vehicle records yet. Submit a tow to start your inventory.</p>'}
-        ${inventory.length ? inventory.map((item) => `<details class="photo-disclosure"><summary>Photos · ${item.photos.length}</summary>
-          ${canSubmitTow ? `
-          <form class="photo-form" data-form="photos" data-tow-id="${escapeHtml(item.id)}">
-            <label>Add vehicle photos<input name="photos" type="file" accept="image/jpeg,image/png,image/webp" multiple required></label>
-            <button class="button button-dark button-small" type="submit">Upload photos</button>
-          </form>` : ''}
-          ${item.photos.length ? `<div class="photo-grid">${item.photos.map((photo) => `<a href="/api/tows/${escapeHtml(item.id)}/photos/${escapeHtml(photo.id)}" target="_blank" rel="noopener"><img src="/api/tows/${escapeHtml(item.id)}/photos/${escapeHtml(photo.id)}" alt="Tow vehicle record photo" loading="lazy"></a>`).join('')}</div>` : ''}
-        </details>`).join('') : ''}
+      ${inventory.length ? `<div class="inventory-list" id="company-inventory">${inventory.map((item) => renderInventoryItem(item, user)).join('')}</div>` : '<div class="inventory-list" id="company-inventory"></div><p class="muted">No vehicle records yet. Submit a tow to start your inventory.</p>'}
+      ${inventoryPage.hasMore ? `<button class="button button-dark load-more-button" data-load-inventory data-role="${escapeHtml(user.role)}" data-before-date="${escapeHtml(inventoryPage.nextCursor.beforeDate)}" data-before-id="${escapeHtml(inventoryPage.nextCursor.beforeId)}" type="button">Load more vehicles</button>` : ''}
     </section>` : ''}
     <p class="form-hint">Estimates are informational only. Final release balances and payments are confirmed directly with your company.</p>`;
 }
@@ -283,37 +387,79 @@ async function openPortal() {
     target.innerHTML = '<p class="muted">Loading your secure portal…</p>';
     openDialog($('#portal-dialog'));
     if (user.role === 'administrator') {
-      const [companiesData, auditData, alertData] = await Promise.all([api('/api/admin/companies'), api('/api/admin/audit'), api('/api/admin/alerts')]);
-      renderAdminPortal(companiesData.companies, auditData.auditLog, alertData.deliveryQueue, target);
+      const [companiesData, auditData, alertData, fraudData, reportingData, partnerAccountsData] = await Promise.all([
+        api('/api/admin/companies'),
+        api('/api/admin/audit'),
+        api('/api/admin/alerts'),
+        api('/api/admin/fraud-events'),
+        api('/api/admin/reporting'),
+        api('/api/admin/partner-access'),
+      ]);
+      renderAdminPortal(companiesData.companies, auditData.auditLog, alertData.deliveryQueue, fraudData.fraudEvents, reportingData.reporting, partnerAccountsData.partnerAccounts, target);
       return;
     }
-    const [companyData, facilitiesData, inventoryData, billingData, membersData] = await Promise.all([
+    const [companyData, facilitiesData, inventoryData, billingData, membersData, claimsData, incidentsData] = await Promise.all([
       api('/api/company/status'),
       api('/api/company/facilities'),
       api('/api/company/inventory'),
       api('/api/billing/status'),
       user.role === 'company_owner' ? api('/api/company/users') : Promise.resolve({ users: [] }),
+      ['company_owner', 'dispatcher'].includes(user.role) ? api('/api/company/recovery-claims') : Promise.resolve({ claims: [] }),
+      ['property_manager', 'company_owner', 'dispatcher'].includes(user.role) ? api('/api/property/incidents') : Promise.resolve({ incidents: [] }),
     ]);
-    target.innerHTML = companyPortalHtml(companyData.company, facilitiesData.facilities, inventoryData.inventory, billingData, membersData.users, user);
+    target.innerHTML = companyPortalHtml(companyData.company, facilitiesData.facilities, inventoryData, billingData, membersData.users, claimsData.claims, incidentsData.incidents, user);
   } catch (error) {
     closeDialog($('#portal-dialog'));
     toast(error.message, true);
   }
 }
 
-function renderAdminPortal(companies, auditLog, deliveryQueue, target) {
+function renderAdminPortal(companies, auditLog, deliveryQueue, fraudEvents, reporting, partnerAccounts, target) {
   const notificationCount = deliveryQueue.reduce((sum, item) => sum + item.count, 0);
   target.innerHTML = `
     <div class="portal-header"><div><p class="eyebrow">NETWORK CONTROL</p><h2>Administrator command center</h2></div>
       <button class="button button-outline" data-action="logout" type="button">Sign out</button></div>
+    <section class="portal-section"><h3>Account security</h3><form class="compact-form" data-form="password-change">
+      <label>Current password<input name="currentPassword" type="password" autocomplete="current-password" required></label>
+      <label>New password (12+ characters)<input name="newPassword" type="password" minlength="12" maxlength="128" autocomplete="new-password" required></label>
+      <button class="button button-dark" type="submit">Change password</button>
+    </form></section>
+    <section class="portal-section"><div class="section-title-row"><h3>Network reporting</h3><button class="button button-dark button-small" data-download-report type="button">Download CSV</button></div>
+      <div class="report-grid">
+        <div><span>COMPANIES</span><strong>${companies.length}</strong></div>
+        <div><span>TOW RECORDS</span><strong>${reporting.tows.total}</strong></div>
+        <div><span>TOWS · 30 DAYS</span><strong>${reporting.tows.last_30_days}</strong></div>
+        <div><span>RELEASED VEHICLES</span><strong>${reporting.tows.released}</strong></div>
+        <div><span>RECOVERY CLAIMS</span><strong>${reporting.claimsByStatus.reduce((sum, row) => sum + row.count, 0)}</strong></div>
+        <div><span>FRAUD EVENTS</span><strong>${reporting.fraudByStatus.reduce((sum, row) => sum + row.count, 0)}</strong></div>
+      </div>
+      <p class="form-hint">Snapshot generated ${escapeHtml(new Date(reporting.generatedAt).toLocaleString())}. The CSV contains aggregate counts, not individual vehicle records.</p>
+    </section>
     <section class="portal-section"><div class="section-title-row"><h3>Company applications</h3><span class="privacy-note">${companies.length} records</span></div>
       ${companies.length ? `<div class="admin-list">${companies.map((company) => `<article class="admin-company">
         <div><strong>${escapeHtml(company.legal_name)}</strong><span>${escapeHtml(company.owner_name)} · ${escapeHtml(company.contact_email)} · ${escapeHtml(company.phone)}</span><small>${company.service_areas.map((area) => `${escapeHtml(area.county)}, ${escapeHtml(area.state)}`).join(' · ') || 'No service areas'}</small><span class="status-chip">${escapeHtml(company.status)}</span><small>Membership: ${escapeHtml(company.membership_tier)} · ${escapeHtml(company.membership_status)}</small>${company.review_note ? `<p>${escapeHtml(company.review_note)}</p>` : ''}</div>
         <div class="admin-actions">${company.status !== 'approved' ? `<button class="button button-orange button-small" data-review="${escapeHtml(company.id)}" data-status="approved">Approve</button>` : ''}${company.status !== 'rejected' ? `<button class="button button-outline button-small" data-review="${escapeHtml(company.id)}" data-status="rejected">Reject</button>` : ''}</div>
       </article>`).join('')}</div>` : '<p class="muted">No company applications have been submitted.</p>'}
     </section>
+    <section class="portal-section"><div class="section-title-row"><h3>Partner account access</h3><span class="privacy-note">${partnerAccounts.filter((account) => !account.partner_access_approved).length} pending review</span></div>
+      <p class="form-hint">Review property-manager and law-enforcement accounts before they can use partner workflows. Approval is an internal review, not external identity verification.</p>
+      ${partnerAccounts.length ? `<div class="admin-list">${partnerAccounts.map((account) => `<article class="admin-company">
+        <div><strong>${escapeHtml(account.full_name)} · ${escapeHtml(account.role.replaceAll('_', ' '))}</strong><span>${escapeHtml(account.email)} · ${escapeHtml(account.company_name)}</span>
+          <small>Created ${escapeHtml(new Date(account.created_at).toLocaleDateString())}</small>
+          <span class="status-chip">${account.partner_access_approved ? 'access approved' : 'awaiting review'}</span>
+          ${account.partner_access_review_note ? `<p>${escapeHtml(account.partner_access_review_note)}</p>` : ''}
+        </div>
+        <div class="admin-actions"><button class="button ${account.partner_access_approved ? 'button-outline' : 'button-orange'} button-small" data-partner-access="${escapeHtml(account.id)}" data-approved="${account.partner_access_approved ? 'false' : 'true'}" type="button">${account.partner_access_approved ? 'Revoke access' : 'Approve access'}</button></div>
+      </article>`).join('')}</div>` : '<p class="muted">No partner accounts have been created.</p>'}
+    </section>
     <section class="portal-section"><h3>Missing vehicle alerts</h3>
       ${notificationCount ? `<div class="coverage-list">${deliveryQueue.map((item) => `<div class="coverage-row"><span><strong>${escapeHtml(item.status)}</strong></span><span>${item.count} notifications</span></div>`).join('')}</div>` : '<p class="muted">No matching alert notifications are queued.</p>'}
+    </section>
+    <section class="portal-section"><div class="section-title-row"><h3>Fraud review queue</h3><span class="privacy-note">${fraudEvents.length} events</span></div>
+      ${fraudEvents.length ? `<div class="fraud-list">${fraudEvents.map((event) => `<article class="fraud-record">
+        <div><strong>${escapeHtml(event.type.replaceAll('_', ' '))}</strong><span>${escapeHtml(event.company_name)} · ${escapeHtml(event.severity)} severity · ${escapeHtml(event.status)}</span><small>${escapeHtml(new Date(event.created_at).toLocaleString())}${event.reviewed_by_email ? ` · Reviewed by ${escapeHtml(event.reviewed_by_email)}` : ''}</small>${event.review_note ? `<p>${escapeHtml(event.review_note)}</p>` : ''}</div>
+        ${event.status === 'open' || event.status === 'investigating' ? `<div class="fraud-actions"><button class="button button-outline button-small" data-fraud-status="${escapeHtml(event.id)}" data-next-status="investigating" type="button">Investigate</button><button class="button button-dark button-small" data-fraud-status="${escapeHtml(event.id)}" data-next-status="cleared" type="button">Clear</button><button class="button button-orange button-small" data-fraud-status="${escapeHtml(event.id)}" data-next-status="confirmed" type="button">Confirm</button></div>` : ''}
+      </article>`).join('')}</div>` : '<p class="muted">No suspicious events have been recorded.</p>'}
     </section>
     <section class="portal-section"><h3>Recent audit log</h3>
       ${auditLog.length ? `<div class="audit-list">${auditLog.slice(0, 40).map((entry) => `<div><strong>${escapeHtml(entry.action)}</strong><span>${escapeHtml(entry.actor_email ?? 'System')} · ${escapeHtml(entry.company_name ?? 'Network')}</span><small>${escapeHtml(new Date(entry.created_at).toLocaleString())} · ${escapeHtml(entry.entity_type)} ${escapeHtml(entry.entity_id ?? '')}</small></div>`).join('')}</div>` : '<p class="muted">Audit events will appear here as company and inventory activity occurs.</p>'}
@@ -323,6 +469,9 @@ function renderAdminPortal(companies, auditLog, deliveryQueue, target) {
 async function formDataToObject(form) {
   const values = Object.fromEntries(new FormData(form).entries());
   if (values.counties) values.counties = values.counties.split(',').map((county) => county.trim()).filter(Boolean);
+  if (form.dataset.form === 'recovery-claim') {
+    values.ownershipAttestation = new FormData(form).get('ownershipAttestation') === 'true';
+  }
   if (values.dailyRate !== undefined) values.dailyRateCents = Math.round(Number(values.dailyRate) * 100);
   delete values.dailyRate;
   if (values.year === '') delete values.year;
@@ -351,6 +500,11 @@ document.addEventListener('click', async (event) => {
     showAuth(openButton.dataset.open === 'register' ? 'register' : 'login');
     return;
   }
+  const authModeButton = event.target.closest('[data-auth-mode]');
+  if (authModeButton) {
+    showAuth(authModeButton.dataset.authMode);
+    return;
+  }
   if (event.target.closest('.modal-close')) {
     closeDialog(event.target.closest('dialog'));
     return;
@@ -358,6 +512,11 @@ document.addEventListener('click', async (event) => {
   const loginButton = event.target.closest('#open-login, #open-login-company, #open-login-partner, #open-login-admin');
   if (loginButton) {
     showAuth('login');
+    return;
+  }
+  const recoveryButton = event.target.closest('[data-recovery-tracking]');
+  if (recoveryButton) {
+    showRecoveryClaim(recoveryButton.dataset.recoveryTracking);
     return;
   }
   const billingPlanButton = event.target.closest('[data-billing-plan]');
@@ -388,6 +547,132 @@ document.addEventListener('click', async (event) => {
       closeDialog($('#portal-dialog'));
       toast('You have signed out.');
     } catch (error) { toast(error.message, true); }
+    return;
+  }
+  if (event.target.closest('[data-download-report]')) {
+    try {
+      const response = await fetch('/api/admin/reporting.csv', { credentials: 'same-origin' });
+      if (!response.ok) throw new Error('The network report could not be downloaded.');
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'wtf-towed-network-report.csv';
+      document.body.append(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      toast('Aggregate network report downloaded.');
+    } catch (error) { toast(error.message, true); }
+    return;
+  }
+  const claimReview = event.target.closest('[data-claim-status]');
+  if (claimReview) {
+    const status = claimReview.dataset.nextStatus;
+    const reviewNote = window.prompt(
+      status === 'needs_evidence'
+        ? 'Describe the evidence needed:'
+        : status === 'approved'
+          ? 'Approval note for the claim:'
+          : 'Reason for rejection:',
+      '',
+    );
+    if (!reviewNote || reviewNote.trim().length < 3) {
+      toast('A review note of at least 3 characters is required.', true);
+      return;
+    }
+    try {
+      await api(`/api/company/recovery-claims/${claimReview.dataset.claimStatus}/status`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status, reviewNote }),
+      });
+      await openPortal();
+      toast(`Recovery claim ${status.replaceAll('_', ' ')}.`);
+    } catch (error) { toast(error.message, true); }
+    return;
+  }
+  const propertyReview = event.target.closest('[data-property-status]');
+  if (propertyReview) {
+    const status = propertyReview.dataset.nextStatus;
+    const reviewNote = window.prompt(status === 'accepted' ? 'Acceptance note:' : 'Decline reason:', '');
+    if (!reviewNote || reviewNote.trim().length < 3) {
+      toast('A review note of at least 3 characters is required.', true);
+      return;
+    }
+    try {
+      await api(`/api/property/incidents/${propertyReview.dataset.propertyStatus}/status`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status, reviewNote }),
+      });
+      await openPortal();
+      toast(`Property incident ${status}.`);
+    } catch (error) { toast(error.message, true); }
+    return;
+  }
+  const fraudReview = event.target.closest('[data-fraud-status]');
+  if (fraudReview) {
+    const status = fraudReview.dataset.nextStatus;
+    const reviewNote = window.prompt(
+      status === 'confirmed'
+        ? 'Confirmation findings:'
+        : status === 'cleared'
+          ? 'Reason for clearing this event:'
+          : 'Investigation note:',
+      '',
+    );
+    if (!reviewNote || reviewNote.trim().length < 3) {
+      toast('A review note of at least 3 characters is required.', true);
+      return;
+    }
+    try {
+      await api(`/api/admin/fraud-events/${fraudReview.dataset.fraudStatus}/status`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status, reviewNote }),
+      });
+      await openPortal();
+      toast(`Fraud event marked ${status}.`);
+    } catch (error) { toast(error.message, true); }
+    return;
+  }
+  const partnerAccess = event.target.closest('[data-partner-access]');
+  if (partnerAccess) {
+    const approved = partnerAccess.dataset.approved === 'true';
+    const reviewNote = window.prompt(approved ? 'Why should this account receive partner access?' : 'Why is partner access being revoked?', '');
+    if (!reviewNote || reviewNote.trim().length < 3) {
+      toast('A review note of at least 3 characters is required.', true);
+      return;
+    }
+    try {
+      await api(`/api/admin/partner-access/${partnerAccess.dataset.partnerAccess}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ approved, reviewNote }),
+      });
+      await openPortal();
+      toast(approved ? 'Partner access approved.' : 'Partner access revoked; active sessions were ended.');
+    } catch (error) { toast(error.message, true); }
+    return;
+  }
+  const loadMore = event.target.closest('[data-load-inventory]');
+  if (loadMore) {
+    loadMore.disabled = true;
+    try {
+      const params = new URLSearchParams({
+        beforeDate: loadMore.dataset.beforeDate,
+        beforeId: loadMore.dataset.beforeId,
+      });
+      const page = await api(`/api/company/inventory?${params}`);
+      $('#company-inventory').insertAdjacentHTML('beforeend', page.inventory.map((item) => renderInventoryItem(item, { role: loadMore.dataset.role })).join(''));
+      if (page.hasMore) {
+        loadMore.dataset.beforeDate = page.nextCursor.beforeDate;
+        loadMore.dataset.beforeId = page.nextCursor.beforeId;
+        loadMore.disabled = false;
+      } else {
+        loadMore.remove();
+      }
+    } catch (error) {
+      loadMore.disabled = false;
+      toast(error.message, true);
+    }
     return;
   }
   const memberToggle = event.target.closest('[data-user-active]');
@@ -452,10 +737,27 @@ document.addEventListener('submit', async (event) => {
       await api('/api/auth/login', { method: 'POST', body: JSON.stringify(values) });
       closeDialog($('#auth-dialog'));
       await openPortal();
+    } else if (formType === 'password-change') {
+      const result = await api('/api/auth/password/change', { method: 'POST', body: JSON.stringify(values) });
+      toast(result.message);
+    } else if (formType === 'password-reset-request') {
+      const result = await api('/api/auth/password-reset/request', { method: 'POST', body: JSON.stringify(values) });
+      closeDialog($('#auth-dialog'));
+      toast(result.message);
+    } else if (formType === 'password-reset-confirm') {
+      const result = await api('/api/auth/password-reset/confirm', { method: 'POST', body: JSON.stringify(values) });
+      closeDialog($('#auth-dialog'));
+      history.replaceState(null, '', `${location.pathname}${location.hash}`);
+      toast(result.message);
     } else if (formType === 'alert') {
       Object.keys(values).forEach((key) => { if (!values[key]) delete values[key]; });
       const result = await api('/api/alerts', { method: 'POST', body: JSON.stringify(values) });
       form.outerHTML = `<div class="notice notice-success">${escapeHtml(result.message)}</div>`;
+    } else if (formType === 'recovery-claim') {
+      Object.keys(values).forEach((key) => { if (values[key] === '') delete values[key]; });
+      const result = await api('/api/recovery-claims', { method: 'POST', body: JSON.stringify(values) });
+      closeDialog($('#auth-dialog'));
+      toast(`Claim ${result.claim.referenceNumber} submitted for towing-company review.`);
     } else if (formType === 'facility') {
       await api('/api/company/facilities', { method: 'POST', body: JSON.stringify(values) });
       toast('Storage facility saved.');
@@ -469,6 +771,18 @@ document.addEventListener('submit', async (event) => {
       await api('/api/company/users', { method: 'POST', body: JSON.stringify(values) });
       toast('Team member added.');
       await openPortal();
+    } else if (formType === 'property-incident') {
+      Object.keys(values).forEach((key) => { if (!values[key]) delete values[key]; });
+      await api('/api/property/incidents', { method: 'POST', body: JSON.stringify(values) });
+      toast('Property incident submitted.');
+      await openPortal();
+    } else if (formType === 'law-lookup') {
+      Object.keys(values).forEach((key) => { if (!values[key]) delete values[key]; });
+      const result = await api('/api/law-enforcement/lookup', { method: 'POST', body: JSON.stringify(values) });
+      const target = $('#law-lookup-results');
+      target.innerHTML = result.records.length
+        ? `<div class="lookup-list">${result.records.map((record) => `<article class="lookup-record"><strong>${escapeHtml(record.tracking_number)} · ${escapeHtml(record.license_plate)} ${escapeHtml(record.registration_state)}</strong><span>${escapeHtml([record.vehicle_year, record.vehicle_color, record.make, record.model].filter(Boolean).join(' '))}</span><span>${escapeHtml(record.facility_name)} · ${escapeHtml(record.facility_address)}, ${escapeHtml(record.facility_city)}, ${escapeHtml(record.facility_state)} ${escapeHtml(record.postal_code)}</span><small>Released status: ${escapeHtml(record.release_status)} · ${escapeHtml(record.authorizationNotice)}</small></article>`).join('')}</div>`
+        : '<p class="muted">No matching company record was found.</p>';
     } else if (formType === 'photos') {
       const body = new FormData(form);
       await api(`/api/tows/${form.dataset.towId}/photos`, { method: 'POST', body });

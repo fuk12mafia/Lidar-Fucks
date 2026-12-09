@@ -135,6 +135,7 @@ async function pruneExpiredData() {
   try {
     await pool.query('DELETE FROM auth_sessions WHERE expires_at <= now()');
     await pool.query('DELETE FROM missing_vehicle_alerts WHERE expires_at <= now()');
+    await pool.query('DELETE FROM search_rate_limits WHERE expires_at <= now()');
   } catch (error) {
     console.error('Unable to prune expired sessions and vehicle alerts:', error);
   }

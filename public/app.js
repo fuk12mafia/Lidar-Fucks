@@ -200,7 +200,7 @@ function renderCoverageRows(data) {
     <div class="coverage-row"><span><strong>${escapeHtml(area.county_name)} County</strong><small>${escapeHtml(area.state_code)}</small></span><span>${escapeHtml(area.company_name)}</span></div>`).join('');
 }
 
-function companyPortalHtml(company, facilities, inventory, billing, user) {
+function companyPortalHtml(company, facilities, inventory, billing, members, user) {
   const isPending = company?.status !== 'approved';
   const canDispatch = ['company_owner', 'dispatcher'].includes(user.role);
   const canSubmitTow = ['company_owner', 'dispatcher', 'driver'].includes(user.role);
@@ -212,7 +212,13 @@ function companyPortalHtml(company, facilities, inventory, billing, user) {
       <button class="button button-outline" data-action="logout" type="button">Sign out</button></div>
     ${isPending ? `<div class="notice notice-warn"><strong>Application ${escapeHtml(company?.status ?? 'not available')}</strong><p>${escapeHtml(company?.review_note || 'You can sign in to check status. Inventory, facilities, and public search listings are enabled after administrator approval.')}</p></div>` : ''}
     <div class="portal-stats"><div><span>COMPANY STATUS</span><strong>${escapeHtml(company?.status ?? '—')}</strong></div><div><span>STORAGE FACILITIES</span><strong>${company?.facility_count ?? 0}</strong></div><div><span>ACTIVE INVENTORY</span><strong>${company?.inventory_count ?? 0}</strong></div></div>
-    ${user.role === 'company_owner' && !isPending ? `<section class="portal-section"><h3>Add a team member</h3><form class="compact-form" data-form="add-user">
+    ${user.role === 'company_owner' && !isPending ? `<section class="portal-section">
+      <div class="section-title-row"><h3>Team access</h3><span class="privacy-note">${members.length} team members</span></div>
+      ${members.length ? `<div class="team-list">${members.map((member) => `<article class="team-member">
+        <div><strong>${escapeHtml(member.full_name)}</strong><span>${escapeHtml(member.email)}</span><small>${escapeHtml(member.role.replaceAll('_', ' '))} · ${escapeHtml(member.active ? 'Active' : 'Deactivated')}</small></div>
+        <button class="button ${member.active ? 'button-outline' : 'button-dark'} button-small" data-user-active="${escapeHtml(member.id)}" data-next-active="${member.active ? 'false' : 'true'}" type="button">${member.active ? 'Deactivate' : 'Reactivate'}</button>
+      </article>`).join('')}</div>` : '<p class="muted">No team members yet.</p>'}
+      <h3>Add a team member</h3><form class="compact-form" data-form="add-user">
       <label>Name<input name="fullName" required></label><label>Email<input name="email" type="email" required></label>
       <label>Temporary password<input name="password" type="password" minlength="12" required></label>
       <label>Role<select name="role"><option value="dispatcher">Dispatcher</option><option value="driver">Driver</option><option value="property_manager">Property manager</option><option value="law_enforcement">Law enforcement</option></select></label>
@@ -281,13 +287,14 @@ async function openPortal() {
       renderAdminPortal(companiesData.companies, auditData.auditLog, alertData.deliveryQueue, target);
       return;
     }
-    const [companyData, facilitiesData, inventoryData, billingData] = await Promise.all([
+    const [companyData, facilitiesData, inventoryData, billingData, membersData] = await Promise.all([
       api('/api/company/status'),
       api('/api/company/facilities'),
       api('/api/company/inventory'),
       api('/api/billing/status'),
+      user.role === 'company_owner' ? api('/api/company/users') : Promise.resolve({ users: [] }),
     ]);
-    target.innerHTML = companyPortalHtml(companyData.company, facilitiesData.facilities, inventoryData.inventory, billingData, user);
+    target.innerHTML = companyPortalHtml(companyData.company, facilitiesData.facilities, inventoryData.inventory, billingData, membersData.users, user);
   } catch (error) {
     closeDialog($('#portal-dialog'));
     toast(error.message, true);
@@ -380,6 +387,20 @@ document.addEventListener('click', async (event) => {
       await api('/api/auth/logout', { method: 'POST' });
       closeDialog($('#portal-dialog'));
       toast('You have signed out.');
+    } catch (error) { toast(error.message, true); }
+    return;
+  }
+  const memberToggle = event.target.closest('[data-user-active]');
+  if (memberToggle) {
+    const active = memberToggle.dataset.nextActive === 'true';
+    if (!active && !window.confirm('Deactivate this team member and revoke all active sessions?')) return;
+    try {
+      await api(`/api/company/users/${memberToggle.dataset.userActive}/active`, {
+        method: 'PATCH',
+        body: JSON.stringify({ active }),
+      });
+      await openPortal();
+      toast(active ? 'Team member reactivated. They must sign in again.' : 'Team member deactivated and sessions revoked.');
     } catch (error) { toast(error.message, true); }
     return;
   }

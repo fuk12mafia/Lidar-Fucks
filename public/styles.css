@@ -153,6 +153,11 @@ input::placeholder { color: #777; }
 .portal-stats strong { text-transform: capitalize; font-family: 'Barlow Condensed',Impact,sans-serif; font-size: 20px; }
 .portal-section { padding: 19px 0; border-top: 1px solid #343434; }
 .portal-section h3 { font-family: 'Barlow Condensed',Impact,sans-serif; font-size: 23px; text-transform: uppercase; margin-bottom: 14px; }
+.team-list { display: flex; flex-direction: column; margin-bottom: 20px; }
+.team-member { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 11px 0; border-bottom: 1px solid #303030; }
+.team-member > div { display: flex; flex-direction: column; gap: 4px; }
+.team-member strong { font-size: 11px; }
+.team-member span, .team-member small { color: #a6a39d; font-size: 10px; text-transform: capitalize; }
 .membership-current { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; padding: 13px; margin-bottom: 12px; background: #222; }
 .membership-current > span { color: #a7a49f; font-size: 9px; letter-spacing: .06em; }
 .membership-current strong { color: var(--orange); font-family: 'Barlow Condensed',Impact,sans-serif; font-size: 20px; text-transform: uppercase; }

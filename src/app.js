@@ -749,6 +749,63 @@ export function createApp({
     }
   });
 
+  app.get('/api/company/users', requireUser, allowRoles('company_owner'), requireApprovedCompany, async (req, res, next) => {
+    try {
+      const { rows } = await pool.query(
+        `SELECT id, full_name, email, role, active, created_at
+         FROM users
+         WHERE company_id = $1 AND role <> 'company_owner'
+         ORDER BY created_at`,
+        [req.user.company_id],
+      );
+      res.json({ users: rows });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.patch('/api/company/users/:id/active', requireUser, allowRoles('company_owner'), requireApprovedCompany, async (req, res, next) => {
+    const userId = z.string().uuid().safeParse(req.params.id);
+    if (!userId.success) return sendValidationError(res, 'Choose a valid team member.');
+    const parsed = validate(z.object({ active: z.boolean() }), req.body);
+    if (parsed.error) return sendValidationError(res, parsed.error);
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const result = await client.query(
+        `UPDATE users SET active = $1
+         WHERE id = $2 AND company_id = $3 AND role <> 'company_owner'
+         RETURNING id, full_name, email, role, active`,
+        [parsed.data.active, userId.data, req.user.company_id],
+      );
+      if (!result.rowCount) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ error: 'Team member not found.' });
+      }
+      if (!parsed.data.active) {
+        await client.query('DELETE FROM auth_sessions WHERE user_id = $1', [userId.data]);
+      }
+      await client.query(
+        `INSERT INTO audit_log (actor_id, company_id, action, entity_type, entity_id, details)
+         VALUES ($1, $2, $3, 'user', $4, $5)`,
+        [
+          req.user.id,
+          req.user.company_id,
+          parsed.data.active ? 'user.reactivated' : 'user.deactivated',
+          userId.data,
+          JSON.stringify({ role: result.rows[0].role }),
+        ],
+      );
+      await client.query('COMMIT');
+      res.json({ user: result.rows[0] });
+    } catch (error) {
+      await client.query('ROLLBACK');
+      next(error);
+    } finally {
+      client.release();
+    }
+  });
+
   app.get('/api/admin/companies', requireUser, allowRoles('administrator'), async (_req, res, next) => {
     try {
       const { rows } = await pool.query(

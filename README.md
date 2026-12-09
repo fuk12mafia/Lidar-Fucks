@@ -20,7 +20,7 @@ No sample companies, vehicle records, users, or credentials are inserted by the 
 - Search by exact license plate and state or VIN, or by three or more descriptive fields; approximate tow dates match within seven days.
 - Public results reveal the approved company's contact information, a city/state pickup area, release status, and tracking number—but never a plate, VIN, facility street address, or exact individual vehicle location.
 - Create 30-day missing-vehicle alerts by plate/state or VIN. Matching records enter a durable PostgreSQL notification outbox.
-- Company owners submit an application and can check review status. After approval they can add facilities and company-scoped team accounts.
+- Company owners submit an application and can check review status. After approval they can add facilities, create company-scoped team accounts, view team access, and deactivate/reactivate accounts. Deactivation revokes active sessions immediately; reactivated members must sign in again.
 - Owners, dispatchers, and drivers can submit tow events, upload up to five private JPEG/PNG/WebP evidence photos (5 MB each), and see inventory. Owners and dispatchers can update release status. Inventory queries always scope records by the signed-in company.
 - Administrators can approve, reject, or suspend companies and inspect the audit log and alert-delivery queue.
 - The service-area view uses only approved company coverage and facility records. Map markers are approximate state positions; county-level coverage is shown in the list. It does not expose vehicle locations.

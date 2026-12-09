@@ -271,3 +271,113 @@ test('company subscription checkout uses the configured plan price, not caller i
     await new Promise((resolve) => billingServer.close(resolve));
   }
 });
+
+test('company owners can deactivate only their own team and deactivation revokes sessions', async () => {
+  const sessionSecret = 'u'.repeat(32);
+  const companyId = 'c1100000-0000-4000-8000-000000000001';
+  const ownerId = 'd1100000-0000-4000-8000-000000000001';
+  const employeeId = 'e1100000-0000-4000-8000-000000000001';
+  const passwordHash = await hashPassword('correct horse battery staple');
+  let savedSessionHash;
+  let employeeActive = true;
+  let revokedForUser = null;
+  let updateCompanyId = null;
+
+  const pool = {
+    async query(sql, values = []) {
+      if (sql.includes('SELECT u.id, u.password_hash FROM users')) {
+        return { rows: [{ id: ownerId, password_hash: passwordHash }] };
+      }
+      if (sql.includes('INSERT INTO auth_sessions')) {
+        savedSessionHash = values[0];
+        return { rows: [] };
+      }
+      if (sql.includes('FROM auth_sessions s')) {
+        return savedSessionHash === values[0] ? {
+          rows: [{
+            id: ownerId,
+            company_id: companyId,
+            email: 'owner@example.com',
+            full_name: 'Owner',
+            role: 'company_owner',
+            active: true,
+            company_status: 'approved',
+            company_name: 'Operator',
+          }],
+        } : { rows: [] };
+      }
+      if (sql.includes('FROM users') && sql.includes("role <> 'company_owner'")) {
+        assert.equal(values[0], companyId);
+        return {
+          rows: [{
+            id: employeeId,
+            full_name: 'Dispatcher',
+            email: 'dispatcher@example.com',
+            role: 'dispatcher',
+            active: employeeActive,
+          }],
+        };
+      }
+      throw new Error(`Unexpected SQL in team-management test: ${sql}`);
+    },
+    async connect() {
+      return {
+        async query(sql, values = []) {
+          if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rowCount: 0, rows: [] };
+          if (sql.includes('UPDATE users SET active')) {
+            employeeActive = values[0];
+            updateCompanyId = values[2];
+            return {
+              rowCount: values[1] === employeeId && values[2] === companyId ? 1 : 0,
+              rows: values[1] === employeeId && values[2] === companyId
+                ? [{ id: employeeId, role: 'dispatcher', active: employeeActive }]
+                : [],
+            };
+          }
+          if (sql.includes('DELETE FROM auth_sessions WHERE user_id')) {
+            revokedForUser = values[0];
+            return { rowCount: 1, rows: [] };
+          }
+          if (sql.includes('INSERT INTO audit_log')) return { rowCount: 1, rows: [] };
+          throw new Error(`Unexpected transactional SQL in team-management test: ${sql}`);
+        },
+        release() {},
+      };
+    },
+  };
+  const teamServer = createServer(createApp({ pool, sessionSecret }));
+  await new Promise((resolve) => teamServer.listen(0, '127.0.0.1', resolve));
+  const teamUrl = `http://127.0.0.1:${teamServer.address().port}`;
+  try {
+    const login = await fetch(`${teamUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'owner@example.com', password: 'correct horse battery staple' }),
+    });
+    const cookie = login.headers.get('set-cookie').split(';')[0];
+
+    const list = await fetch(`${teamUrl}/api/company/users`, { headers: { cookie } });
+    assert.equal(list.status, 200);
+    assert.equal((await list.json()).users[0].id, employeeId);
+
+    const deactivated = await fetch(`${teamUrl}/api/company/users/${employeeId}/active`, {
+      method: 'PATCH',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ active: false }),
+    });
+    assert.equal(deactivated.status, 200);
+    assert.equal((await deactivated.json()).user.active, false);
+    assert.equal(employeeActive, false);
+    assert.equal(revokedForUser, employeeId);
+    assert.equal(updateCompanyId, companyId);
+
+    const wrongCompanyMember = await fetch(`${teamUrl}/api/company/users/e2100000-0000-4000-8000-000000000001/active`, {
+      method: 'PATCH',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ active: false }),
+    });
+    assert.equal(wrongCompanyMember.status, 404);
+  } finally {
+    await new Promise((resolve) => teamServer.close(resolve));
+  }
+});

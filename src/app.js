@@ -11,6 +11,7 @@ import {
   hashPassword,
   hashSessionToken,
   makeTrackingNumber,
+  makeClaimReference,
   normalizePlate,
   normalizeVin,
   US_STATE_CODES,
@@ -129,6 +130,13 @@ export function createApp({
     standardHeaders: 'draft-8',
     legacyHeaders: false,
     message: { error: 'Billing request limit reached. Try again later.' },
+  });
+  const claimLimiter = rateLimit({
+    windowMs: 60 * 60 * 1000,
+    limit: 8,
+    standardHeaders: 'draft-8',
+    legacyHeaders: false,
+    message: { error: 'Claim limit reached. Try again later.' },
   });
 
   const billingConfigured = Boolean(stripe && stripeWebhookSecret && appBaseUrl);
@@ -455,6 +463,75 @@ export function createApp({
     }
   });
 
+  app.post('/api/recovery-claims', claimLimiter, async (req, res, next) => {
+    const parsed = validate(z.object({
+      trackingNumber: z.string().trim().regex(/^WTF-[A-F0-9]{12}$/, 'Enter a valid WTF tracking number.'),
+      fullName: z.string().trim().min(2).max(120),
+      email: emailSchema,
+      phone: z.string().trim().min(7).max(30).optional().or(z.literal('')),
+      relationship: z.enum(['owner', 'co_owner', 'authorized_agent', 'family_member']),
+      ownershipAttestation: z.literal(true),
+      evidenceReference: z.string().trim().min(3).max(500).optional().or(z.literal('')),
+    }), req.body);
+    if (parsed.error) return sendValidationError(res, parsed.error);
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const tow = await client.query(
+        `SELECT t.id, t.company_id
+         FROM tow_events t JOIN companies c ON c.id = t.company_id
+         WHERE t.tracking_number = $1 AND c.status = 'approved'
+           AND t.release_status <> 'released'
+         FOR SHARE`,
+        [parsed.data.trackingNumber],
+      );
+      if (!tow.rowCount) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ error: 'An active vehicle record was not found for that tracking number.' });
+      }
+      const result = await client.query(
+        `INSERT INTO recovery_claims
+         (reference_number, tow_event_id, company_id, claimant_name, claimant_email,
+          claimant_phone, relationship, ownership_attestation, evidence_reference)
+         VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), $7, true, NULLIF($8, ''))
+         RETURNING id, reference_number, status, created_at`,
+        [
+          makeClaimReference(),
+          tow.rows[0].id,
+          tow.rows[0].company_id,
+          parsed.data.fullName,
+          parsed.data.email,
+          parsed.data.phone ?? '',
+          parsed.data.relationship,
+          parsed.data.evidenceReference ?? '',
+        ],
+      );
+      await client.query(
+        `INSERT INTO audit_log (company_id, action, entity_type, entity_id, details)
+         VALUES ($1, 'recovery_claim.submitted', 'recovery_claim', $2::text, $3)`,
+        [
+          tow.rows[0].company_id,
+          result.rows[0].id,
+          JSON.stringify({ trackingNumber: parsed.data.trackingNumber, relationship: parsed.data.relationship }),
+        ],
+      );
+      await client.query('COMMIT');
+      res.status(201).json({
+        claim: {
+          referenceNumber: result.rows[0].reference_number,
+          status: result.rows[0].status,
+          createdAt: result.rows[0].created_at,
+        },
+        message: 'Claim submitted. The towing company must verify ownership and supporting evidence before approval.',
+      });
+    } catch (error) {
+      await client.query('ROLLBACK');
+      next(error);
+    } finally {
+      client.release();
+    }
+  });
+
   app.get('/api/coverage', async (_req, res, next) => {
     try {
       const { rows } = await pool.query(
@@ -756,6 +833,50 @@ export function createApp({
       if (!rows[0]) return res.status(404).json({ error: 'Vehicle record not found.' });
       await audit(req.user, 'tow.status_changed', 'tow_event', rows[0].id, { releaseStatus: rows[0].release_status });
       res.json({ tow: rows[0] });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.get('/api/company/recovery-claims', requireUser, allowRoles('company_owner', 'dispatcher'), requireApprovedCompany, async (req, res, next) => {
+    try {
+      const { rows } = await pool.query(
+        `SELECT c.id, c.reference_number, c.claimant_name, c.claimant_email, c.claimant_phone,
+                c.relationship, c.ownership_attestation, c.evidence_reference, c.status,
+                c.review_note, c.created_at, c.reviewed_at,
+                t.tracking_number, t.make, t.model, t.license_plate, t.registration_state
+         FROM recovery_claims c JOIN tow_events t ON t.id = c.tow_event_id
+         WHERE c.company_id = $1
+         ORDER BY c.created_at DESC LIMIT 250`,
+        [req.user.company_id],
+      );
+      res.json({ claims: rows });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.patch('/api/company/recovery-claims/:id/status', requireUser, allowRoles('company_owner', 'dispatcher'), requireApprovedCompany, async (req, res, next) => {
+    const claimId = z.string().uuid().safeParse(req.params.id);
+    if (!claimId.success) return sendValidationError(res, 'Choose a valid recovery claim.');
+    const parsed = validate(z.object({
+      status: z.enum(['needs_evidence', 'approved', 'rejected']),
+      reviewNote: z.string().trim().min(3).max(1000),
+    }), req.body);
+    if (parsed.error) return sendValidationError(res, parsed.error);
+    try {
+      const { rows } = await pool.query(
+        `UPDATE recovery_claims SET status = $1, review_note = $2, reviewed_by = $3,
+           reviewed_at = now()
+         WHERE id = $4 AND company_id = $5
+         RETURNING id, reference_number, status`,
+        [parsed.data.status, parsed.data.reviewNote, req.user.id, claimId.data, req.user.company_id],
+      );
+      if (!rows[0]) return res.status(404).json({ error: 'Recovery claim not found.' });
+      await audit(req.user, `recovery_claim.${parsed.data.status}`, 'recovery_claim', rows[0].id, {
+        referenceNumber: rows[0].reference_number,
+      });
+      res.json({ claim: rows[0] });
     } catch (error) {
       next(error);
     }

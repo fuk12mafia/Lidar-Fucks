@@ -85,6 +85,31 @@ function showAuth(mode = 'login') {
   openDialog($('#auth-dialog'));
 }
 
+function showRecoveryClaim(trackingNumber) {
+  $('#auth-content').innerHTML = `
+    <p class="eyebrow">VEHICLE RECOVERY CLAIM</p>
+    <h2>Start ownership review.</h2>
+    <p class="muted">This submits an attestation to the towing company. It does not prove ownership or authorize pickup or payment.</p>
+    <form class="stack-form" data-form="recovery-claim">
+      <label>WTF tracking number<input name="trackingNumber" value="${escapeHtml(trackingNumber)}" readonly></label>
+      <label>Claimant full name<input name="fullName" autocomplete="name" required maxlength="120"></label>
+      <label>Contact email<input name="email" type="email" autocomplete="email" required></label>
+      <label>Contact phone (optional)<input name="phone" type="tel" autocomplete="tel"></label>
+      <label>Your relationship to vehicle
+        <select name="relationship" required>
+          <option value="owner">Registered owner</option>
+          <option value="co_owner">Co-owner</option>
+          <option value="authorized_agent">Authorized agent</option>
+          <option value="family_member">Family member</option>
+        </select>
+      </label>
+      <label>Ownership evidence reference (optional)<input name="evidenceReference" maxlength="500" placeholder="Registration, title, or company case reference"></label>
+      <label class="attestation"><input name="ownershipAttestation" type="checkbox" value="true" required> I attest that I am authorized to claim this vehicle and will provide requested evidence.</label>
+      <button class="button button-orange" type="submit">Submit claim for review</button>
+    </form>`;
+  openDialog($('#auth-dialog'));
+}
+
 function formatStatus(status) {
   return ({
     awaiting_payment: 'Contact company for release balance',
@@ -138,6 +163,7 @@ function showSearchResults(data) {
         <div class="result-details"><span><small>REPORTED</small>${escapeHtml(new Date(record.towDate).toLocaleDateString())}</span><span><small>PICKUP AREA</small>${escapeHtml(record.pickupArea)}</span></div>
         <div class="result-company"><div><small>CONTACT THE TOWING COMPANY</small><strong>${escapeHtml(record.company.name)}</strong></div><a class="button button-small button-orange" href="tel:${escapeHtml(record.company.phone)}">${escapeHtml(record.company.phone)}</a></div>
         <p class="recovery-note">Call the company to verify ownership, confirm release requirements, and arrange pickup. Payment is handled directly with the towing company.</p>
+        <button class="button button-dark button-small recovery-claim-button" type="button" data-recovery-tracking="${escapeHtml(record.trackingNumber)}">Start recovery claim</button>
       </article>`).join('')}</div>
       <p class="search-disclaimer">No plate, VIN, facility address, or exact vehicle location is shown in public results.</p>`;
 }
@@ -220,7 +246,7 @@ function renderCoverageRows(data) {
     <div class="coverage-row"><span><strong>${escapeHtml(area.county_name)} County</strong><small>${escapeHtml(area.state_code)}</small></span><span>${escapeHtml(area.company_name)}</span></div>`).join('');
 }
 
-function companyPortalHtml(company, facilities, inventoryPage, billing, members, user) {
+function companyPortalHtml(company, facilities, inventoryPage, billing, members, claims, user) {
   const isPending = company?.status !== 'approved';
   const canDispatch = ['company_owner', 'dispatcher'].includes(user.role);
   const canSubmitTow = ['company_owner', 'dispatcher', 'driver'].includes(user.role);
@@ -233,6 +259,21 @@ function companyPortalHtml(company, facilities, inventoryPage, billing, members,
       <button class="button button-outline" data-action="logout" type="button">Sign out</button></div>
     ${isPending ? `<div class="notice notice-warn"><strong>Application ${escapeHtml(company?.status ?? 'not available')}</strong><p>${escapeHtml(company?.review_note || 'You can sign in to check status. Inventory, facilities, and public search listings are enabled after administrator approval.')}</p></div>` : ''}
     <div class="portal-stats"><div><span>COMPANY STATUS</span><strong>${escapeHtml(company?.status ?? '—')}</strong></div><div><span>STORAGE FACILITIES</span><strong>${company?.facility_count ?? 0}</strong></div><div><span>ACTIVE INVENTORY</span><strong>${company?.inventory_count ?? 0}</strong></div></div>
+    ${['company_owner', 'dispatcher'].includes(user.role) ? `<section class="portal-section"><div class="section-title-row"><h3>Recovery claims</h3><span class="privacy-note">${claims.length} claims</span></div>
+      ${claims.length ? `<div class="claim-list">${claims.map((claim) => `<article class="claim-record">
+        <div><strong>${escapeHtml(claim.reference_number)}</strong><span>${escapeHtml(claim.claimant_name)} · ${escapeHtml(claim.claimant_email)}${claim.claimant_phone ? ` · ${escapeHtml(claim.claimant_phone)}` : ''}</span>
+          <small>${escapeHtml(claim.relationship.replaceAll('_', ' '))} · ${escapeHtml(claim.tracking_number)} · ${escapeHtml([claim.make, claim.model].filter(Boolean).join(' '))}</small>
+          ${claim.evidence_reference ? `<p>Evidence reference: ${escapeHtml(claim.evidence_reference)}</p>` : ''}
+          ${claim.review_note ? `<p>Review: ${escapeHtml(claim.review_note)}</p>` : ''}
+        </div>
+        <div class="claim-actions"><span class="status-chip">${escapeHtml(claim.status.replaceAll('_', ' '))}</span>
+          ${claim.status === 'submitted' || claim.status === 'needs_evidence' ? `
+            <button class="button button-dark button-small" data-claim-status="${escapeHtml(claim.id)}" data-next-status="needs_evidence" type="button">Request evidence</button>
+            <button class="button button-orange button-small" data-claim-status="${escapeHtml(claim.id)}" data-next-status="approved" type="button">Approve claim</button>
+            <button class="button button-outline button-small" data-claim-status="${escapeHtml(claim.id)}" data-next-status="rejected" type="button">Reject</button>` : ''}
+        </div>
+      </article>`).join('')}</div>` : '<p class="muted">No recovery claims have been submitted.</p>'}
+    </section>` : ''}
     ${user.role === 'company_owner' && !isPending ? `<section class="portal-section">
       <div class="section-title-row"><h3>Team access</h3><span class="privacy-note">${members.length} team members</span></div>
       ${members.length ? `<div class="team-list">${members.map((member) => `<article class="team-member">
@@ -297,14 +338,15 @@ async function openPortal() {
       renderAdminPortal(companiesData.companies, auditData.auditLog, alertData.deliveryQueue, target);
       return;
     }
-    const [companyData, facilitiesData, inventoryData, billingData, membersData] = await Promise.all([
+    const [companyData, facilitiesData, inventoryData, billingData, membersData, claimsData] = await Promise.all([
       api('/api/company/status'),
       api('/api/company/facilities'),
       api('/api/company/inventory'),
       api('/api/billing/status'),
       user.role === 'company_owner' ? api('/api/company/users') : Promise.resolve({ users: [] }),
+      ['company_owner', 'dispatcher'].includes(user.role) ? api('/api/company/recovery-claims') : Promise.resolve({ claims: [] }),
     ]);
-    target.innerHTML = companyPortalHtml(companyData.company, facilitiesData.facilities, inventoryData, billingData, membersData.users, user);
+    target.innerHTML = companyPortalHtml(companyData.company, facilitiesData.facilities, inventoryData, billingData, membersData.users, claimsData.claims, user);
   } catch (error) {
     closeDialog($('#portal-dialog'));
     toast(error.message, true);
@@ -333,6 +375,9 @@ function renderAdminPortal(companies, auditLog, deliveryQueue, target) {
 async function formDataToObject(form) {
   const values = Object.fromEntries(new FormData(form).entries());
   if (values.counties) values.counties = values.counties.split(',').map((county) => county.trim()).filter(Boolean);
+  if (form.dataset.form === 'recovery-claim') {
+    values.ownershipAttestation = new FormData(form).get('ownershipAttestation') === 'true';
+  }
   if (values.dailyRate !== undefined) values.dailyRateCents = Math.round(Number(values.dailyRate) * 100);
   delete values.dailyRate;
   if (values.year === '') delete values.year;
@@ -370,6 +415,11 @@ document.addEventListener('click', async (event) => {
     showAuth('login');
     return;
   }
+  const recoveryButton = event.target.closest('[data-recovery-tracking]');
+  if (recoveryButton) {
+    showRecoveryClaim(recoveryButton.dataset.recoveryTracking);
+    return;
+  }
   const billingPlanButton = event.target.closest('[data-billing-plan]');
   if (billingPlanButton) {
     try {
@@ -397,6 +447,31 @@ document.addEventListener('click', async (event) => {
       await api('/api/auth/logout', { method: 'POST' });
       closeDialog($('#portal-dialog'));
       toast('You have signed out.');
+    } catch (error) { toast(error.message, true); }
+    return;
+  }
+  const claimReview = event.target.closest('[data-claim-status]');
+  if (claimReview) {
+    const status = claimReview.dataset.nextStatus;
+    const reviewNote = window.prompt(
+      status === 'needs_evidence'
+        ? 'Describe the evidence needed:'
+        : status === 'approved'
+          ? 'Approval note for the claim:'
+          : 'Reason for rejection:',
+      '',
+    );
+    if (!reviewNote || reviewNote.trim().length < 3) {
+      toast('A review note of at least 3 characters is required.', true);
+      return;
+    }
+    try {
+      await api(`/api/company/recovery-claims/${claimReview.dataset.claimStatus}/status`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status, reviewNote }),
+      });
+      await openPortal();
+      toast(`Recovery claim ${status.replaceAll('_', ' ')}.`);
     } catch (error) { toast(error.message, true); }
     return;
   }
@@ -489,6 +564,11 @@ document.addEventListener('submit', async (event) => {
       Object.keys(values).forEach((key) => { if (!values[key]) delete values[key]; });
       const result = await api('/api/alerts', { method: 'POST', body: JSON.stringify(values) });
       form.outerHTML = `<div class="notice notice-success">${escapeHtml(result.message)}</div>`;
+    } else if (formType === 'recovery-claim') {
+      Object.keys(values).forEach((key) => { if (values[key] === '') delete values[key]; });
+      const result = await api('/api/recovery-claims', { method: 'POST', body: JSON.stringify(values) });
+      closeDialog($('#auth-dialog'));
+      toast(`Claim ${result.claim.referenceNumber} submitted for towing-company review.`);
     } else if (formType === 'facility') {
       await api('/api/company/facilities', { method: 'POST', body: JSON.stringify(values) });
       toast('Storage facility saved.');

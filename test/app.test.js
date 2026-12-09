@@ -519,3 +519,78 @@ test('driver inventory uses company-scoped keyset pagination and only includes t
     await new Promise((resolve) => driverServer.close(resolve));
   }
 });
+
+test('public recovery claims require an active tracking number and ownership attestation', async () => {
+  const towId = 'c1100000-0000-4000-8000-000000000001';
+  const companyId = 'd1100000-0000-4000-8000-000000000001';
+  let insertedClaim;
+  const pool = {
+    async connect() {
+      return {
+        async query(sql, values = []) {
+          if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rowCount: 0, rows: [] };
+          if (sql.includes('SELECT t.id, t.company_id')) {
+            return values[0] === 'WTF-0123456789AB'
+              ? { rowCount: 1, rows: [{ id: towId, company_id: companyId }] }
+              : { rowCount: 0, rows: [] };
+          }
+          if (sql.includes('INSERT INTO recovery_claims')) {
+            insertedClaim = values;
+            return {
+              rowCount: 1,
+              rows: [{
+                id: 'e1100000-0000-4000-8000-000000000001',
+                reference_number: values[0],
+                status: 'submitted',
+                created_at: new Date('2026-12-09T00:00:00Z'),
+              }],
+            };
+          }
+          if (sql.includes('INSERT INTO audit_log')) return { rowCount: 1, rows: [] };
+          throw new Error(`Unexpected SQL in recovery claim test: ${sql}`);
+        },
+        release() {},
+      };
+    },
+  };
+  const claimServer = createServer(createApp({ pool, sessionSecret: 'w'.repeat(32) }));
+  await new Promise((resolve) => claimServer.listen(0, '127.0.0.1', resolve));
+  const claimUrl = `http://127.0.0.1:${claimServer.address().port}`;
+  try {
+    const noAttestation = await fetch(`${claimUrl}/api/recovery-claims`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        trackingNumber: 'WTF-0123456789AB',
+        fullName: 'Test Claimant',
+        email: 'claimant@example.com',
+        relationship: 'owner',
+        ownershipAttestation: false,
+      }),
+    });
+    assert.equal(noAttestation.status, 400);
+    assert.equal(insertedClaim, undefined);
+
+    const submitted = await fetch(`${claimUrl}/api/recovery-claims`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        trackingNumber: 'WTF-0123456789AB',
+        fullName: 'Test Claimant',
+        email: 'claimant@example.com',
+        phone: '803-555-0102',
+        relationship: 'owner',
+        ownershipAttestation: true,
+        evidenceReference: 'Registration 123',
+      }),
+    });
+    assert.equal(submitted.status, 201);
+    const body = await submitted.json();
+    assert.match(body.claim.referenceNumber, /^CLM-[A-F0-9]{10}$/);
+    assert.equal(body.claim.status, 'submitted');
+    assert.equal(insertedClaim[1], towId);
+    assert.equal(insertedClaim[2], companyId);
+  } finally {
+    await new Promise((resolve) => claimServer.close(resolve));
+  }
+});

@@ -7,6 +7,7 @@ import {
   hashPassword,
   hashSessionToken,
   makeTrackingNumber,
+  makeClaimReference,
   normalizePlate,
   normalizeVin,
   US_STATE_CODES,
@@ -63,4 +64,5 @@ test('creates opaque sessions and unique-format tow tracking identifiers', () =>
   assert.equal(token.length, 43);
   assert.notEqual(hashSessionToken(token, 'a'.repeat(32)), hashSessionToken(token, 'b'.repeat(32)));
   assert.match(makeTrackingNumber(), /^WTF-[A-F0-9]{12}$/);
+  assert.match(makeClaimReference(), /^CLM-[A-F0-9]{10}$/);
 });

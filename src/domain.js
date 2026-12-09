@@ -22,6 +22,10 @@ export function makeTrackingNumber() {
   return `WTF-${randomBytes(6).toString('hex').toUpperCase()}`;
 }
 
+export function makeClaimReference() {
+  return `CLM-${randomBytes(5).toString('hex').toUpperCase()}`;
+}
+
 export function hashSessionToken(token, secret) {
   return createHmac('sha256', secret).update(token).digest('hex');
 }

@@ -158,6 +158,15 @@ input::placeholder { color: #777; }
 .team-member > div { display: flex; flex-direction: column; gap: 4px; }
 .team-member strong { font-size: 11px; }
 .team-member span, .team-member small { color: #a6a39d; font-size: 10px; text-transform: capitalize; }
+.attestation { display: grid; grid-template-columns: 18px 1fr; align-items: start; color: #c9c6c0; line-height: 1.5; }
+.attestation input { width: 18px; height: 18px; margin: 0; accent-color: var(--orange); }
+.recovery-claim-button { margin-top: 12px; }
+.claim-list { display: flex; flex-direction: column; }
+.claim-record { display: flex; justify-content: space-between; align-items: start; gap: 12px; padding: 12px 0; border-bottom: 1px solid #303030; }
+.claim-record > div:first-child { display: flex; flex-direction: column; gap: 5px; }
+.claim-record strong { font-size: 11px; }
+.claim-record span, .claim-record small, .claim-record p { color: #a6a39d; font-size: 10px; margin: 0; }
+.claim-actions { display: flex; flex-wrap: wrap; justify-content: end; gap: 6px; width: 290px; }
 .membership-current { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; padding: 13px; margin-bottom: 12px; background: #222; }
 .membership-current > span { color: #a7a49f; font-size: 9px; letter-spacing: .06em; }
 .membership-current strong { color: var(--orange); font-family: 'Barlow Condensed',Impact,sans-serif; font-size: 20px; text-transform: uppercase; }

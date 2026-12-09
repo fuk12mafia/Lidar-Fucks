@@ -1,5 +1,7 @@
 # WTF Towed
 
+[![WTF Towed CI](https://github.com/fuk12mafia/Lidar-Fucks/actions/workflows/ci.yml/badge.svg)](https://github.com/fuk12mafia/Lidar-Fucks/actions/workflows/ci.yml)
+
 WTF Towed is a mobile-first vehicle recovery registry and towing-operations PWA. This repository starts with the public finder, company enrollment and review, private company inventory, tow submissions, photo evidence, and an administrator review desk.
 
 ## Run locally

@@ -34,6 +34,10 @@ export function createSessionToken() {
   return randomBytes(32).toString('base64url');
 }
 
+export function createPasswordResetToken() {
+  return randomBytes(32).toString('base64url');
+}
+
 export async function hashPassword(password) {
   const salt = randomBytes(16);
   const derivedKey = await scrypt(password, salt, 64);

@@ -12,6 +12,7 @@ import {
   hashSessionToken,
   makeTrackingNumber,
   makeClaimReference,
+  createPasswordResetToken,
   normalizePlate,
   normalizeVin,
   US_STATE_CODES,
@@ -130,6 +131,13 @@ export function createApp({
     standardHeaders: 'draft-8',
     legacyHeaders: false,
     message: { error: 'Billing request limit reached. Try again later.' },
+  });
+  const resetLimiter = rateLimit({
+    windowMs: 60 * 60 * 1000,
+    limit: 5,
+    standardHeaders: 'draft-8',
+    legacyHeaders: false,
+    message: { error: 'Password reset request limit reached. Try again later.' },
   });
   const claimLimiter = rateLimit({
     windowMs: 60 * 60 * 1000,
@@ -284,6 +292,90 @@ export function createApp({
       res.json({ message: 'Signed out.' });
     } catch (error) {
       next(error);
+    }
+  });
+
+  app.post('/api/auth/password-reset/request', resetLimiter, async (req, res, next) => {
+    const parsed = validate(z.object({ email: emailSchema }), req.body);
+    if (parsed.error) return sendValidationError(res, parsed.error);
+    try {
+      const { rows } = await pool.query(
+        `SELECT id, email FROM users WHERE email = $1 AND active = true`,
+        [parsed.data.email],
+      );
+      if (rows[0]) {
+        const token = createPasswordResetToken();
+        await pool.query(
+          `UPDATE password_reset_tokens SET used_at = now()
+           WHERE user_id = $1 AND used_at IS NULL`,
+          [rows[0].id],
+        );
+        await pool.query(
+          `INSERT INTO password_reset_tokens (user_id, token_hash, expires_at)
+           VALUES ($1, $2, now() + INTERVAL '30 minutes')`,
+          [rows[0].id, hashSessionToken(token, sessionSecret)],
+        );
+        if (smtp && appBaseUrl) {
+          const resetUrl = new URL(`/?reset=${encodeURIComponent(token)}`, appBaseUrl).toString();
+          await smtp.send({
+            to: rows[0].email,
+            subject: 'Reset your WTF Towed password',
+            text: `Use this secure link within 30 minutes:\n${resetUrl}\n\nIf you did not request this, ignore the message.`,
+          }).catch((error) => {
+            console.error('Unable to deliver password reset email:', error);
+          });
+        }
+      }
+      res.json({ message: 'If that account exists, password reset instructions may be sent.' });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post('/api/auth/password-reset/confirm', resetLimiter, async (req, res, next) => {
+    const parsed = validate(z.object({
+      token: z.string().trim().min(43).max(43),
+      password: passwordSchema,
+    }), req.body);
+    if (parsed.error) return sendValidationError(res, parsed.error);
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows } = await client.query(
+        `SELECT r.id, r.user_id
+         FROM password_reset_tokens r JOIN users u ON u.id = r.user_id
+         WHERE r.token_hash = $1 AND r.used_at IS NULL
+           AND r.expires_at > now() AND u.active = true
+         FOR UPDATE OF r`,
+        [hashSessionToken(parsed.data.token, sessionSecret)],
+      );
+      if (!rows[0]) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ error: 'This reset link is invalid or has expired.' });
+      }
+      const passwordHash = await hashPassword(parsed.data.password);
+      await client.query(
+        `UPDATE users SET password_hash = $1 WHERE id = $2`,
+        [passwordHash, rows[0].user_id],
+      );
+      await client.query(
+        `UPDATE password_reset_tokens SET used_at = now()
+         WHERE user_id = $1 AND used_at IS NULL`,
+        [rows[0].user_id],
+      );
+      await client.query('DELETE FROM auth_sessions WHERE user_id = $1', [rows[0].user_id]);
+      await client.query(
+        `INSERT INTO audit_log (actor_id, company_id, action, entity_type, entity_id)
+         VALUES ($1, NULL, 'password_reset.completed', 'user', $1::text)`,
+        [rows[0].user_id],
+      );
+      await client.query('COMMIT');
+      res.json({ message: 'Password updated. Sign in again on all devices.' });
+    } catch (error) {
+      await client.query('ROLLBACK');
+      next(error);
+    } finally {
+      client.release();
     }
   });
 

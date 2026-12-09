@@ -905,3 +905,44 @@ test('administrator reporting and CSV export use aggregate counts only', async (
     await new Promise((resolve) => reportServer.close(resolve));
   }
 });
+
+test('password reset is privacy-preserving and rejects invalid reset tokens', async () => {
+  const sessionSecret = 'q'.repeat(32);
+  const pool = {
+    async query(sql) {
+      if (sql.includes('SELECT id, email FROM users')) return { rows: [] };
+      throw new Error(`Unexpected SQL in reset test: ${sql}`);
+    },
+    async connect() {
+      return {
+        async query(sql) {
+          if (sql === 'BEGIN' || sql === 'ROLLBACK') return { rowCount: 0, rows: [] };
+          if (sql.includes('FROM password_reset_tokens r JOIN users u')) return { rowCount: 0, rows: [] };
+          throw new Error(`Unexpected transactional SQL in reset test: ${sql}`);
+        },
+        release() {},
+      };
+    },
+  };
+  const resetServer = createServer(createApp({ pool, sessionSecret, appBaseUrl: 'https://wtftowed.example' }));
+  await new Promise((resolve) => resetServer.listen(0, '127.0.0.1', resolve));
+  const resetUrl = `http://127.0.0.1:${resetServer.address().port}`;
+  try {
+    const request = await fetch(`${resetUrl}/api/auth/password-reset/request`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'unknown@example.com' }),
+    });
+    assert.equal(request.status, 200);
+    assert.match((await request.json()).message, /If that account exists/i);
+
+    const confirm = await fetch(`${resetUrl}/api/auth/password-reset/confirm`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token: 'A'.repeat(43), password: 'a-new-password-123' }),
+    });
+    assert.equal(confirm.status, 400);
+  } finally {
+    await new Promise((resolve) => resetServer.close(resolve));
+  }
+});

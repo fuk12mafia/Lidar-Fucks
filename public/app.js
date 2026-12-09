@@ -57,7 +57,24 @@ function statesSelect(name, initial = '') {
 
 function showAuth(mode = 'login') {
   const content = $('#auth-content');
-  if (mode === 'register') {
+  if (mode === 'forgot') {
+    content.innerHTML = `
+      <p class="eyebrow">ACCOUNT RECOVERY</p><h2>Reset password.</h2>
+      <p class="muted">Enter your account email. We do not reveal whether an account exists.</p>
+      <form class="stack-form" data-form="password-reset-request">
+        <label>Email<input name="email" type="email" autocomplete="email" required></label>
+        <button class="button button-orange" type="submit">Send reset instructions</button>
+      </form>
+      <p class="form-hint"><button class="inline-link" type="button" data-auth-mode="login">Back to sign in</button></p>`;
+  } else if (mode === 'reset') {
+    content.innerHTML = `
+      <p class="eyebrow">SECURE ACCOUNT RESET</p><h2>Choose a new password.</h2>
+      <form class="stack-form" data-form="password-reset-confirm">
+        <input type="hidden" name="token" value="${escapeHtml(new URLSearchParams(location.search).get('reset') ?? '')}">
+        <label>New password (12+ characters)<input name="password" type="password" minlength="12" maxlength="128" autocomplete="new-password" required></label>
+        <button class="button button-orange" type="submit">Update password</button>
+      </form>`;
+  } else if (mode === 'register') {
     content.innerHTML = `
       <p class="eyebrow">JOIN THE NETWORK</p><h2>Register your company.</h2>
       <p class="muted">Applications are reviewed before your company or inventory can appear publicly.</p>
@@ -80,6 +97,7 @@ function showAuth(mode = 'login') {
         <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
         <button class="button button-orange" type="submit">Sign in <span aria-hidden="true">→</span></button>
       </form>
+      <p class="form-hint"><button class="inline-link" type="button" data-auth-mode="forgot">Forgot password?</button></p>
       <p class="form-hint">New towing company? <button class="inline-link" type="button" data-open="register">Apply for access</button></p>`;
   }
   openDialog($('#auth-dialog'));
@@ -217,6 +235,9 @@ async function loadCoverage() {
       const filterState = () => {
         coverageFilter = coverageFilter === state ? null : state;
         loadCoverage();
+        if (new URLSearchParams(location.search).get('reset')) {
+          showAuth('reset');
+        }
       };
       marker.addEventListener('click', filterState);
       marker.addEventListener('keydown', (event) => {
@@ -457,6 +478,11 @@ document.addEventListener('click', async (event) => {
     showAuth(openButton.dataset.open === 'register' ? 'register' : 'login');
     return;
   }
+  const authModeButton = event.target.closest('[data-auth-mode]');
+  if (authModeButton) {
+    showAuth(authModeButton.dataset.authMode);
+    return;
+  }
   if (event.target.closest('.modal-close')) {
     closeDialog(event.target.closest('dialog'));
     return;
@@ -671,6 +697,15 @@ document.addEventListener('submit', async (event) => {
       await api('/api/auth/login', { method: 'POST', body: JSON.stringify(values) });
       closeDialog($('#auth-dialog'));
       await openPortal();
+    } else if (formType === 'password-reset-request') {
+      const result = await api('/api/auth/password-reset/request', { method: 'POST', body: JSON.stringify(values) });
+      closeDialog($('#auth-dialog'));
+      toast(result.message);
+    } else if (formType === 'password-reset-confirm') {
+      const result = await api('/api/auth/password-reset/confirm', { method: 'POST', body: JSON.stringify(values) });
+      closeDialog($('#auth-dialog'));
+      history.replaceState(null, '', `${location.pathname}${location.hash}`);
+      toast(result.message);
     } else if (formType === 'alert') {
       Object.keys(values).forEach((key) => { if (!values[key]) delete values[key]; });
       const result = await api('/api/alerts', { method: 'POST', body: JSON.stringify(values) });

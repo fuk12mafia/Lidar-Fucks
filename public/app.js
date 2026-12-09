@@ -438,7 +438,7 @@ function renderAdminPortal(companies, auditLog, deliveryQueue, fraudEvents, repo
     <section class="portal-section"><div class="section-title-row"><h3>Company applications</h3><span class="privacy-note">${companies.length} records</span></div>
       ${companies.length ? `<div class="admin-list">${companies.map((company) => `<article class="admin-company">
         <div><strong>${escapeHtml(company.legal_name)}</strong><span>${escapeHtml(company.owner_name)} · ${escapeHtml(company.contact_email)} · ${escapeHtml(company.phone)}</span><small>${company.service_areas.map((area) => `${escapeHtml(area.county)}, ${escapeHtml(area.state)}`).join(' · ') || 'No service areas'}</small><span class="status-chip">${escapeHtml(company.status)}</span><small>Membership: ${escapeHtml(company.membership_tier)} · ${escapeHtml(company.membership_status)}</small>${company.review_note ? `<p>${escapeHtml(company.review_note)}</p>` : ''}</div>
-        <div class="admin-actions">${company.status !== 'approved' ? `<button class="button button-orange button-small" data-review="${escapeHtml(company.id)}" data-status="approved">Approve</button>` : ''}${company.status !== 'rejected' ? `<button class="button button-outline button-small" data-review="${escapeHtml(company.id)}" data-status="rejected">Reject</button>` : ''}</div>
+        <div class="admin-actions">${company.status !== 'approved' ? `<button class="button button-orange button-small" data-review="${escapeHtml(company.id)}" data-status="approved" type="button">Approve</button>` : `<button class="button button-outline button-small" data-review="${escapeHtml(company.id)}" data-status="suspended" type="button">Suspend</button>`}${company.status !== 'rejected' ? `<button class="button button-outline button-small" data-review="${escapeHtml(company.id)}" data-status="rejected" type="button">Reject</button>` : ''}</div>
       </article>`).join('')}</div>` : '<p class="muted">No company applications have been submitted.</p>'}
     </section>
     <section class="portal-section"><div class="section-title-row"><h3>Partner account access</h3><span class="privacy-note">${partnerAccounts.filter((account) => !account.partner_access_approved).length} pending review</span></div>
@@ -691,16 +691,26 @@ document.addEventListener('click', async (event) => {
   }
   const review = event.target.closest('[data-review]');
   if (review) {
-    if (!window.confirm(`${review.dataset.status === 'approved' ? 'Approve' : 'Reject'} this company application?`)) return;
-    const note = review.dataset.status === 'rejected' ? window.prompt('Optional reason for rejection:') : '';
+    const status = review.dataset.status;
+    const action = status === 'approved' ? 'Approve' : status === 'suspended' ? 'Suspend' : 'Reject';
+    if (!window.confirm(`${action} this company?`)) return;
+    const note = status === 'suspended'
+      ? window.prompt('Required reason for suspension:')
+      : status === 'rejected'
+        ? window.prompt('Optional reason for rejection:')
+        : '';
     if (note === null) return;
+    if (status === 'suspended' && note.trim().length < 3) {
+      toast('A suspension reason of at least 3 characters is required.', true);
+      return;
+    }
     try {
       await api(`/api/admin/companies/${review.dataset.review}/review`, {
         method: 'PATCH',
-        body: JSON.stringify({ status: review.dataset.status, note }),
+        body: JSON.stringify({ status, note }),
       });
       await openPortal();
-      toast(`Company ${review.dataset.status}.`);
+      toast(`Company ${status}.`);
     } catch (error) { toast(error.message, true); }
   }
 });

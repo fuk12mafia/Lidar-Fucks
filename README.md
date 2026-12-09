@@ -63,3 +63,5 @@ No sample companies, vehicle records, users, or credentials are inserted by the 
 ## Checks
 
 Run `npm test` for focused domain and API privacy/authentication checks. `npm run check` also performs JavaScript syntax checks.
+
+Run `npm run preflight:staging` after migrations to validate a staging environment. Run `npm run preflight:production` before release to require HTTPS, SMTP, Stripe, and core database configuration.

@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#111111">
+    <meta name="description" content="Find your vehicle and connect with verified towing companies.">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-title" content="WTF Towed">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black">
+    <link rel="manifest" href="/manifest.webmanifest">
+    <link rel="icon" href="/icon.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/styles.css">
+    <title>WTF TOWED — Find it. Claim it. Get it back.</title>
+  </head>
+  <body>
+    <header class="site-header">
+      <a class="brand" href="/" aria-label="WTF Towed home"><span>WTF</span> TOWED</a>
+      <nav class="main-nav" aria-label="Main navigation">
+        <a href="#find">Find a vehicle</a>
+        <a href="#coverage">Coverage</a>
+        <a href="#business">For businesses</a>
+        <button class="button button-outline" id="install-app" type="button" hidden>Install app</button>
+        <button class="button button-outline" id="open-login" type="button">Portal login</button>
+      </nav>
+      <button class="menu-toggle" id="menu-toggle" aria-label="Toggle navigation" aria-expanded="false">☰</button>
+    </header>
+
+    <main>
+      <section class="hero">
+        <div class="hero-copy">
+          <p class="eyebrow"><span class="live-dot"></span> VEHICLE RECOVERY NETWORK</p>
+          <h1>Where the <span>F**k</span><br>is my car?</h1>
+          <p class="hero-subtitle">A tow is stressful enough. Find your vehicle, see who has it, and get clear next steps.</p>
+          <a class="button button-orange" href="#find">Find my vehicle <span aria-hidden="true">→</span></a>
+          <p class="hero-note">Search is private. We never publish individual vehicle locations.</p>
+        </div>
+        <div class="hero-card" aria-label="Vehicle search preview">
+          <div class="hero-card-top"><span>NETWORK STATUS</span><span class="status-chip">LIVE RECORDS ONLY</span></div>
+          <div class="hero-card-number">50<span> states, one search</span></div>
+          <div class="route-lines"><i></i><i></i><i></i><i></i></div>
+          <div class="hero-card-bottom"><span>LEXINGTON + RICHLAND, SC</span><span class="coordinate-mark">WTF / 001</span></div>
+        </div>
+      </section>
+
+      <section class="search-section section-wrap" id="find">
+        <div class="section-heading">
+          <div><p class="eyebrow">PUBLIC VEHICLE FINDER</p><h2>Start with what you know.</h2></div>
+          <p>Enter one or more details. Results only come from participating companies with approved accounts.</p>
+        </div>
+        <form id="search-form" class="search-form">
+          <label>License plate<input name="licensePlate" autocomplete="off" placeholder="ABC 1234"></label>
+          <label>Registration state<select name="registrationState"><option value="">Select state</option></select></label>
+          <label>VIN<input name="vin" autocomplete="off" placeholder="Full VIN"></label>
+          <label>Make<input name="make" placeholder="Toyota"></label>
+          <label>Model<input name="model" placeholder="Camry"></label>
+          <label>Color<input name="color" placeholder="Silver"></label>
+          <label>County<input name="county" placeholder="Richland"></label>
+          <label>Approx. tow date<input name="towDate" type="date"></label>
+          <div class="form-actions"><button class="button button-orange" type="submit">Search network <span aria-hidden="true">→</span></button><span class="form-hint">Plate searches require a registration state.</span></div>
+        </form>
+        <div id="search-results" class="results" aria-live="polite"></div>
+      </section>
+
+      <section class="coverage-section" id="coverage">
+        <div class="section-wrap coverage-layout">
+          <div>
+            <p class="eyebrow">COVERAGE, NOT GUESSES</p>
+            <h2>Verified operators.<br>Real service areas.</h2>
+            <p class="muted">Coverage appears here only after a towing company is reviewed and approved. We never display restricted vehicle locations on the map.</p>
+            <div class="coverage-states"><span>50-state database</span><span>South Carolina first</span><span>Live participating companies</span></div>
+          </div>
+          <div class="coverage-panel">
+            <div class="coverage-panel-head"><span>NETWORK COVERAGE</span><span class="map-label">UNITED STATES</span></div>
+            <p class="map-status" id="coverage-map-status">Loading approved coverage…</p>
+            <div class="coverage-map">
+              <svg class="coverage-map-svg" viewBox="0 0 100 100" role="group" aria-label="Interactive map of approved service areas">
+                <path class="map-shape" aria-hidden="true" d="M17 22 L25 18 32 21 39 18 47 23 54 19 61 24 70 21 78 28 84 39 79 46 82 54 74 61 70 78 62 81 55 76 50 88 43 78 34 77 28 64 23 49 19 38 14 31Z"/>
+                <g id="coverage-markers"></g>
+              </svg>
+            </div>
+            <p class="map-help">State markers are approximate. County coverage is listed below.</p>
+            <div id="coverage-list" class="coverage-list"><p>Loading approved service areas…</p></div>
+            <h3 class="facility-coverage-heading">Approved storage facilities</h3>
+            <div id="facility-coverage-list" class="coverage-list"><p>Loading approved facilities…</p></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="business-section section-wrap" id="business">
+        <div class="section-heading">
+          <div><p class="eyebrow">BUILT FOR THE PEOPLE WHO MOVE CARS</p><h2>One network. Every side of a tow.</h2></div>
+          <p>Company inventory, driver submissions, and an administrator review desk share the same records—with role-based access.</p>
+        </div>
+        <div class="portal-grid">
+          <article class="portal-card"><span class="portal-index">01 / OPERATORS</span><h3>Towing companies</h3><p>Register your business. Add facilities and authorized team members after approval.</p><button class="text-button" data-open="register">Register company <span>→</span></button></article>
+          <article class="portal-card"><span class="portal-index">02 / FIELD</span><h3>Drivers + dispatch</h3><p>Submit a tow with a unique tracking number; manage status from your company inventory.</p><button class="text-button" id="open-login-company">Open company portal <span>→</span></button></article>
+          <article class="portal-card"><span class="portal-index">03 / PARTNERS</span><h3>Property + law enforcement</h3><p>Partner accounts are provisioned by an approved company. No public vehicle detail is exposed.</p><button class="text-button" id="open-login-partner">Partner sign in <span>→</span></button></article>
+          <article class="portal-card"><span class="portal-index">04 / NETWORK</span><h3>Administrator desk</h3><p>Review company applications and inspect the network audit log.</p><button class="text-button" id="open-login-admin">Administrator sign in <span>→</span></button></article>
+        </div>
+      </section>
+
+      <section class="trust-strip"><div class="section-wrap trust-inner"><strong>FIND IT.</strong><span></span><strong>CLAIM IT.</strong><span></span><strong>GET IT BACK.</strong><p>Private by design. Built for verified operators.</p></div></section>
+    </main>
+
+    <footer class="site-footer"><a class="brand" href="/"><span>WTF</span> TOWED</a><p>Independent recovery network. No fabricated listings. No public vehicle locations.</p><span>© <span id="year"></span> WTF Towed</span></footer>
+
+    <dialog id="auth-dialog" class="modal">
+      <button type="button" class="modal-close" aria-label="Close dialog">×</button>
+      <div id="auth-content"></div>
+    </dialog>
+    <dialog id="portal-dialog" class="modal modal-wide">
+      <button type="button" class="modal-close" aria-label="Close dialog">×</button>
+      <div id="portal-content"></div>
+    </dialog>
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    <script src="/app.js" type="module"></script>
+  </body>
+</html>

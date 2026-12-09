@@ -1,0 +1,383 @@
+import test, { after, before } from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { createApp } from '../src/app.js';
+import { hashPassword, hashSessionToken } from '../src/domain.js';
+
+let server;
+let baseUrl;
+let queryCount;
+
+before(async () => {
+  queryCount = 0;
+  const pool = {
+    async query(sql) {
+      queryCount += 1;
+      if (sql.includes('FROM tow_events t')) {
+        return {
+          rows: [{
+            license_plate: 'SECRET-PLATE',
+            vin: 'SECRET-VIN',
+            address: 'Private street address',
+            make: 'Toyota',
+            model: 'Camry',
+            vehicle_color: 'Silver',
+            county_name: 'Richland',
+            registration_state: 'SC',
+            tow_date: '2026-12-01',
+            release_status: 'awaiting_payment',
+            tracking_number: 'WTF-0123456789AB',
+            company_name: 'Approved Towing',
+            company_phone: '803-555-0100',
+            facility_city: 'Columbia',
+            facility_state: 'SC',
+            facility_phone: '803-555-0101',
+          }],
+        };
+      }
+      return { rows: [] };
+    },
+  };
+  server = createServer(createApp({ pool, sessionSecret: 's'.repeat(32) }));
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  baseUrl = `http://127.0.0.1:${server.address().port}`;
+});
+
+after(async () => {
+  await new Promise((resolve) => server.close(resolve));
+});
+
+test('public search results omit plates, VINs, and exact storage addresses', async () => {
+  const response = await fetch(`${baseUrl}/api/search`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ licensePlate: 'ABC123', registrationState: 'SC' }),
+  });
+  assert.equal(response.status, 200);
+  const responseBody = await response.text();
+  assert.match(responseBody, /Approved Towing/);
+  assert.match(responseBody, /Columbia, SC/);
+  assert.doesNotMatch(responseBody, /SECRET-PLATE|SECRET-VIN|Private street address/);
+});
+
+test('public searches require a sufficiently specific identifier', async () => {
+  const previousQueryCount = queryCount;
+  const response = await fetch(`${baseUrl}/api/search`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ make: 'Toyota' }),
+  });
+  assert.equal(response.status, 400);
+  assert.equal(queryCount, previousQueryCount);
+});
+
+test('rejects cross-origin state-changing requests', async () => {
+  const response = await fetch(`${baseUrl}/api/auth/logout`, {
+    method: 'POST',
+    headers: { origin: 'https://attacker.example', 'content-type': 'application/json' },
+  });
+  assert.equal(response.status, 403);
+});
+
+test('keeps company inventory behind authentication', async () => {
+  const response = await fetch(`${baseUrl}/api/company/inventory`);
+  assert.equal(response.status, 401);
+});
+
+test('serves the installable PWA shell', async () => {
+  const [page, manifest, worker] = await Promise.all([
+    fetch(`${baseUrl}/`),
+    fetch(`${baseUrl}/manifest.webmanifest`),
+    fetch(`${baseUrl}/sw.js`),
+  ]);
+  assert.equal(page.status, 200);
+  assert.match(await page.text(), /WTF TOWED/);
+  assert.equal(manifest.status, 200);
+  assert.equal(worker.status, 200);
+  assert.match(await manifest.text(), /"display": "standalone"/);
+});
+
+test('login creates an opaque session and inventory reads stay company-scoped', async () => {
+  const sessionSecret = 'p'.repeat(32);
+  const companyId = 'c1100000-0000-4000-8000-000000000001';
+  const userId = 'd1100000-0000-4000-8000-000000000001';
+  const passwordHash = await hashPassword('correct horse battery staple');
+  let savedSessionHash;
+  let inventoryCompanyId;
+  const pool = {
+    async query(sql, values = []) {
+      if (sql.includes('SELECT u.id, u.password_hash FROM users')) {
+        return { rows: values[0] === 'owner@example.com' ? [{ id: userId, password_hash: passwordHash }] : [] };
+      }
+      if (sql.includes('INSERT INTO auth_sessions')) {
+        savedSessionHash = values[0];
+        return { rows: [] };
+      }
+      if (sql.includes('FROM auth_sessions s')) {
+        return savedSessionHash === values[0] ? {
+          rows: [{
+            id: userId, company_id: companyId, email: 'owner@example.com', full_name: 'Owner',
+            role: 'company_owner', active: true, company_status: 'approved', company_name: 'Operator',
+          }],
+        } : { rows: [] };
+      }
+      if (sql.includes('FROM tow_events t JOIN storage_facilities')) {
+        inventoryCompanyId = values[0];
+        return { rows: [] };
+      }
+      throw new Error(`Unexpected SQL in auth test: ${sql}`);
+    },
+  };
+  const authServer = createServer(createApp({ pool, sessionSecret }));
+  await new Promise((resolve) => authServer.listen(0, '127.0.0.1', resolve));
+  const authUrl = `http://127.0.0.1:${authServer.address().port}`;
+  try {
+    const login = await fetch(`${authUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'OWNER@example.com', password: 'correct horse battery staple' }),
+    });
+
+    assert.equal(login.status, 200);
+    const cookie = login.headers.get('set-cookie').split(';')[0];
+    const sessionToken = cookie.split('=')[1];
+    assert.notEqual(savedSessionHash, sessionToken);
+    assert.equal(savedSessionHash, hashSessionToken(sessionToken, sessionSecret));
+
+    const inventory = await fetch(`${authUrl}/api/company/inventory`, { headers: { cookie } });
+    assert.equal(inventory.status, 200);
+    assert.equal(inventoryCompanyId, companyId);
+
+    const administratorEndpoint = await fetch(`${authUrl}/api/admin/companies`, { headers: { cookie } });
+    assert.equal(administratorEndpoint.status, 403);
+  } finally {
+    await new Promise((resolve) => authServer.close(resolve));
+  }
+});
+
+test('company subscription checkout uses the configured plan price, not caller input', async () => {
+  const sessionSecret = 'b'.repeat(32);
+  const companyId = 'c1100000-0000-4000-8000-000000000001';
+  const userId = 'd1100000-0000-4000-8000-000000000001';
+  const passwordHash = await hashPassword('correct horse battery staple');
+  const expectedPriceId = 'price_configured_professional';
+  let savedSessionHash;
+  let checkoutArguments;
+  let userRole = 'company_owner';
+  const pool = {
+    async query(sql, values = []) {
+      if (sql.includes('SELECT u.id, u.password_hash FROM users')) {
+        return { rows: [{ id: userId, password_hash: passwordHash }] };
+      }
+      if (sql.includes('INSERT INTO auth_sessions')) {
+        savedSessionHash = values[0];
+        return { rows: [] };
+      }
+      if (sql.includes('FROM auth_sessions s')) {
+        return {
+          rows: [{
+            id: userId,
+            company_id: companyId,
+            email: 'owner@example.com',
+            full_name: 'Owner',
+            role: userRole,
+            active: true,
+            company_status: 'approved',
+            company_name: 'Operator',
+          }],
+        };
+      }
+      if (sql.includes('SELECT id, legal_name, contact_email, stripe_customer_id')) {
+        return {
+          rows: [{
+            id: companyId,
+            legal_name: 'Operator LLC',
+            contact_email: 'owner@example.com',
+            stripe_customer_id: null,
+            stripe_subscription_id: null,
+            membership_status: 'free',
+          }],
+        };
+      }
+      if (sql.includes('UPDATE companies SET stripe_customer_id')) {
+        return { rows: [{ stripe_customer_id: 'cus_configured' }] };
+      }
+      if (sql.includes('INSERT INTO audit_log')) return { rows: [] };
+      throw new Error(`Unexpected SQL in billing checkout test: ${sql}`);
+    },
+  };
+  const stripe = {
+    customers: {
+      async create(customer, options) {
+        assert.equal(customer.metadata.company_id, companyId);
+        assert.equal(options.idempotencyKey, `wtf-towed-company-${companyId}`);
+        return { id: 'cus_configured' };
+      },
+    },
+    checkout: {
+      sessions: {
+        async create(options) {
+          checkoutArguments = options;
+          return { url: 'https://checkout.stripe.com/session-test' };
+        },
+      },
+    },
+  };
+  const billingServer = createServer(createApp({
+    pool,
+    sessionSecret,
+    stripe,
+    stripeWebhookSecret: 'whsec_test',
+    stripePriceIds: { professional: expectedPriceId, enterprise: null },
+    appBaseUrl: 'https://wtftowed.example',
+  }));
+  await new Promise((resolve) => billingServer.listen(0, '127.0.0.1', resolve));
+  const billingUrl = `http://127.0.0.1:${billingServer.address().port}`;
+  try {
+    const login = await fetch(`${billingUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'owner@example.com', password: 'correct horse battery staple' }),
+    });
+    const cookie = login.headers.get('set-cookie').split(';')[0];
+
+    const checkout = await fetch(`${billingUrl}/api/billing/checkout`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ plan: 'professional', priceId: 'price_attacker_controlled' }),
+    });
+    assert.equal(checkout.status, 200);
+    assert.equal((await checkout.json()).url, 'https://checkout.stripe.com/session-test');
+    assert.deepEqual(checkoutArguments.line_items, [{ price: expectedPriceId, quantity: 1 }]);
+    assert.deepEqual(checkoutArguments.metadata, { company_id: companyId, plan_key: 'professional' });
+
+    const missingPlan = await fetch(`${billingUrl}/api/billing/checkout`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ plan: 'enterprise' }),
+    });
+    assert.equal(missingPlan.status, 503);
+
+    userRole = 'driver';
+    const driverCheckout = await fetch(`${billingUrl}/api/billing/checkout`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ plan: 'professional' }),
+    });
+    assert.equal(driverCheckout.status, 403);
+    assert.deepEqual(checkoutArguments.line_items, [{ price: expectedPriceId, quantity: 1 }]);
+    assert.notEqual(savedSessionHash, cookie.split('=')[1]);
+  } finally {
+    await new Promise((resolve) => billingServer.close(resolve));
+  }
+});
+
+test('company owners can deactivate only their own team and deactivation revokes sessions', async () => {
+  const sessionSecret = 'u'.repeat(32);
+  const companyId = 'c1100000-0000-4000-8000-000000000001';
+  const ownerId = 'd1100000-0000-4000-8000-000000000001';
+  const employeeId = 'e1100000-0000-4000-8000-000000000001';
+  const passwordHash = await hashPassword('correct horse battery staple');
+  let savedSessionHash;
+  let employeeActive = true;
+  let revokedForUser = null;
+  let updateCompanyId = null;
+
+  const pool = {
+    async query(sql, values = []) {
+      if (sql.includes('SELECT u.id, u.password_hash FROM users')) {
+        return { rows: [{ id: ownerId, password_hash: passwordHash }] };
+      }
+      if (sql.includes('INSERT INTO auth_sessions')) {
+        savedSessionHash = values[0];
+        return { rows: [] };
+      }
+      if (sql.includes('FROM auth_sessions s')) {
+        return savedSessionHash === values[0] ? {
+          rows: [{
+            id: ownerId,
+            company_id: companyId,
+            email: 'owner@example.com',
+            full_name: 'Owner',
+            role: 'company_owner',
+            active: true,
+            company_status: 'approved',
+            company_name: 'Operator',
+          }],
+        } : { rows: [] };
+      }
+      if (sql.includes('FROM users') && sql.includes("role <> 'company_owner'")) {
+        assert.equal(values[0], companyId);
+        return {
+          rows: [{
+            id: employeeId,
+            full_name: 'Dispatcher',
+            email: 'dispatcher@example.com',
+            role: 'dispatcher',
+            active: employeeActive,
+          }],
+        };
+      }
+      throw new Error(`Unexpected SQL in team-management test: ${sql}`);
+    },
+    async connect() {
+      return {
+        async query(sql, values = []) {
+          if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rowCount: 0, rows: [] };
+          if (sql.includes('UPDATE users SET active')) {
+            employeeActive = values[0];
+            updateCompanyId = values[2];
+            return {
+              rowCount: values[1] === employeeId && values[2] === companyId ? 1 : 0,
+              rows: values[1] === employeeId && values[2] === companyId
+                ? [{ id: employeeId, role: 'dispatcher', active: employeeActive }]
+                : [],
+            };
+          }
+          if (sql.includes('DELETE FROM auth_sessions WHERE user_id')) {
+            revokedForUser = values[0];
+            return { rowCount: 1, rows: [] };
+          }
+          if (sql.includes('INSERT INTO audit_log')) return { rowCount: 1, rows: [] };
+          throw new Error(`Unexpected transactional SQL in team-management test: ${sql}`);
+        },
+        release() {},
+      };
+    },
+  };
+  const teamServer = createServer(createApp({ pool, sessionSecret }));
+  await new Promise((resolve) => teamServer.listen(0, '127.0.0.1', resolve));
+  const teamUrl = `http://127.0.0.1:${teamServer.address().port}`;
+  try {
+    const login = await fetch(`${teamUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'owner@example.com', password: 'correct horse battery staple' }),
+    });
+    const cookie = login.headers.get('set-cookie').split(';')[0];
+
+    const list = await fetch(`${teamUrl}/api/company/users`, { headers: { cookie } });
+    assert.equal(list.status, 200);
+    assert.equal((await list.json()).users[0].id, employeeId);
+
+    const deactivated = await fetch(`${teamUrl}/api/company/users/${employeeId}/active`, {
+      method: 'PATCH',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ active: false }),
+    });
+    assert.equal(deactivated.status, 200);
+    assert.equal((await deactivated.json()).user.active, false);
+    assert.equal(employeeActive, false);
+    assert.equal(revokedForUser, employeeId);
+    assert.equal(updateCompanyId, companyId);
+
+    const wrongCompanyMember = await fetch(`${teamUrl}/api/company/users/e2100000-0000-4000-8000-000000000001/active`, {
+      method: 'PATCH',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ active: false }),
+    });
+    assert.equal(wrongCompanyMember.status, 404);
+  } finally {
+    await new Promise((resolve) => teamServer.close(resolve));
+  }
+});

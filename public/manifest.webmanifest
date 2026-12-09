@@ -1,0 +1,12 @@
+{
+  "name": "WTF Towed",
+  "short_name": "WTF Towed",
+  "description": "Find your vehicle and connect with verified towing companies.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#111111",
+  "theme_color": "#111111",
+  "icons": [
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+  ]
+}

@@ -93,6 +93,26 @@ function formatStatus(status) {
   })[status] ?? status;
 }
 
+function renderInventoryItem(item, user) {
+  const canDispatch = ['company_owner', 'dispatcher'].includes(user.role);
+  const canSubmitTow = ['company_owner', 'dispatcher', 'driver'].includes(user.role);
+  return `<article class="inventory-record">
+    <div class="inventory-item">
+      <div><strong>${escapeHtml(item.license_plate)} · ${escapeHtml(item.registration_state)}</strong><span>${escapeHtml([item.vehicle_year, item.vehicle_color, item.make, item.model].filter(Boolean).join(' '))}</span><small>${escapeHtml(item.tracking_number)} · ${escapeHtml(item.facility_name)} · ${escapeHtml(item.county_name)} County</small></div>
+      <div class="inventory-controls"><span class="status-chip">${escapeHtml(formatStatus(item.release_status))}</span><span>Est. storage: $${(item.estimatedStorageCents / 100).toFixed(2)}</span>
+        ${canDispatch ? `<select aria-label="Update vehicle release status" data-status-for="${escapeHtml(item.id)}"><option value="awaiting_payment" ${item.release_status === 'awaiting_payment' ? 'selected' : ''}>Awaiting payment</option><option value="ready_for_pickup" ${item.release_status === 'ready_for_pickup' ? 'selected' : ''}>Ready for pickup</option><option value="released">Released</option></select>` : ''}
+      </div>
+    </div>
+    <details class="photo-disclosure"><summary>Photos · ${item.photos.length}</summary>
+      ${canSubmitTow ? `<form class="photo-form" data-form="photos" data-tow-id="${escapeHtml(item.id)}">
+        <label>Add vehicle photos<input name="photos" type="file" accept="image/jpeg,image/png,image/webp" multiple required></label>
+        <button class="button button-dark button-small" type="submit">Upload photos</button>
+      </form>` : ''}
+      ${item.photos.length ? `<div class="photo-grid">${item.photos.map((photo) => `<a href="/api/tows/${escapeHtml(item.id)}/photos/${escapeHtml(photo.id)}" target="_blank" rel="noopener"><img src="/api/tows/${escapeHtml(item.id)}/photos/${escapeHtml(photo.id)}" alt="Tow vehicle record photo" loading="lazy"></a>`).join('')}</div>` : ''}
+    </details>
+  </article>`;
+}
+
 function showSearchResults(data) {
   const target = $('#search-results');
   if (!data.results.length) {
@@ -200,10 +220,11 @@ function renderCoverageRows(data) {
     <div class="coverage-row"><span><strong>${escapeHtml(area.county_name)} County</strong><small>${escapeHtml(area.state_code)}</small></span><span>${escapeHtml(area.company_name)}</span></div>`).join('');
 }
 
-function companyPortalHtml(company, facilities, inventory, billing, members, user) {
+function companyPortalHtml(company, facilities, inventoryPage, billing, members, user) {
   const isPending = company?.status !== 'approved';
   const canDispatch = ['company_owner', 'dispatcher'].includes(user.role);
   const canSubmitTow = ['company_owner', 'dispatcher', 'driver'].includes(user.role);
+  const inventory = inventoryPage.inventory;
   const membership = billing.membership;
   const tierNames = { free: 'Free', professional: 'Professional', enterprise: 'Enterprise' };
   const paidPlan = ['professional', 'enterprise'].includes(membership.membership_tier);
@@ -259,19 +280,8 @@ function companyPortalHtml(company, facilities, inventory, billing, members, use
         <button class="button button-orange" type="submit">Create tow record</button></form>` : '<p class="muted">Ask an owner or dispatcher to add a storage facility before submitting a tow.</p>'}
     </section>` : ''}
     <section class="portal-section"><div class="section-title-row"><h3>Vehicle inventory</h3><span class="privacy-note">Visible to your company only</span></div>
-      ${inventory.length ? `<div class="inventory-list">${inventory.map((item) => `<article class="inventory-item">
-        <div><strong>${escapeHtml(item.license_plate)} · ${escapeHtml(item.registration_state)}</strong><span>${escapeHtml([item.vehicle_year, item.vehicle_color, item.make, item.model].filter(Boolean).join(' '))}</span><small>${escapeHtml(item.tracking_number)} · ${escapeHtml(item.facility_name)} · ${escapeHtml(item.county_name)} County</small></div>
-        <div class="inventory-controls"><span class="status-chip">${escapeHtml(formatStatus(item.release_status))}</span><span>Est. storage: $${(item.estimatedStorageCents / 100).toFixed(2)}</span>
-          ${canDispatch ? `<select aria-label="Update vehicle release status" data-status-for="${escapeHtml(item.id)}"><option value="awaiting_payment" ${item.release_status === 'awaiting_payment' ? 'selected' : ''}>Awaiting payment</option><option value="ready_for_pickup" ${item.release_status === 'ready_for_pickup' ? 'selected' : ''}>Ready for pickup</option><option value="released">Released</option></select>` : ''}
-        </div></article>`).join('')}</div>` : '<p class="muted">No vehicle records yet. Submit a tow to start your inventory.</p>'}
-        ${inventory.length ? inventory.map((item) => `<details class="photo-disclosure"><summary>Photos · ${item.photos.length}</summary>
-          ${canSubmitTow ? `
-          <form class="photo-form" data-form="photos" data-tow-id="${escapeHtml(item.id)}">
-            <label>Add vehicle photos<input name="photos" type="file" accept="image/jpeg,image/png,image/webp" multiple required></label>
-            <button class="button button-dark button-small" type="submit">Upload photos</button>
-          </form>` : ''}
-          ${item.photos.length ? `<div class="photo-grid">${item.photos.map((photo) => `<a href="/api/tows/${escapeHtml(item.id)}/photos/${escapeHtml(photo.id)}" target="_blank" rel="noopener"><img src="/api/tows/${escapeHtml(item.id)}/photos/${escapeHtml(photo.id)}" alt="Tow vehicle record photo" loading="lazy"></a>`).join('')}</div>` : ''}
-        </details>`).join('') : ''}
+      ${inventory.length ? `<div class="inventory-list" id="company-inventory">${inventory.map((item) => renderInventoryItem(item, user)).join('')}</div>` : '<div class="inventory-list" id="company-inventory"></div><p class="muted">No vehicle records yet. Submit a tow to start your inventory.</p>'}
+      ${inventoryPage.hasMore ? `<button class="button button-dark load-more-button" data-load-inventory data-role="${escapeHtml(user.role)}" data-before-date="${escapeHtml(inventoryPage.nextCursor.beforeDate)}" data-before-id="${escapeHtml(inventoryPage.nextCursor.beforeId)}" type="button">Load more vehicles</button>` : ''}
     </section>` : ''}
     <p class="form-hint">Estimates are informational only. Final release balances and payments are confirmed directly with your company.</p>`;
 }
@@ -294,7 +304,7 @@ async function openPortal() {
       api('/api/billing/status'),
       user.role === 'company_owner' ? api('/api/company/users') : Promise.resolve({ users: [] }),
     ]);
-    target.innerHTML = companyPortalHtml(companyData.company, facilitiesData.facilities, inventoryData.inventory, billingData, membersData.users, user);
+    target.innerHTML = companyPortalHtml(companyData.company, facilitiesData.facilities, inventoryData, billingData, membersData.users, user);
   } catch (error) {
     closeDialog($('#portal-dialog'));
     toast(error.message, true);
@@ -388,6 +398,29 @@ document.addEventListener('click', async (event) => {
       closeDialog($('#portal-dialog'));
       toast('You have signed out.');
     } catch (error) { toast(error.message, true); }
+    return;
+  }
+  const loadMore = event.target.closest('[data-load-inventory]');
+  if (loadMore) {
+    loadMore.disabled = true;
+    try {
+      const params = new URLSearchParams({
+        beforeDate: loadMore.dataset.beforeDate,
+        beforeId: loadMore.dataset.beforeId,
+      });
+      const page = await api(`/api/company/inventory?${params}`);
+      $('#company-inventory').insertAdjacentHTML('beforeend', page.inventory.map((item) => renderInventoryItem(item, { role: loadMore.dataset.role })).join(''));
+      if (page.hasMore) {
+        loadMore.dataset.beforeDate = page.nextCursor.beforeDate;
+        loadMore.dataset.beforeId = page.nextCursor.beforeId;
+        loadMore.disabled = false;
+      } else {
+        loadMore.remove();
+      }
+    } catch (error) {
+      loadMore.disabled = false;
+      toast(error.message, true);
+    }
     return;
   }
   const memberToggle = event.target.closest('[data-user-active]');

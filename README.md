@@ -13,6 +13,19 @@ Requirements: Node.js 22+ and PostgreSQL 14+.
 5. Create the first administrator using `ADMIN_EMAIL`, `ADMIN_PASSWORD` (14+ characters), and optionally `ADMIN_NAME`, then run `npm run admin:create`.
 6. Start the server with `npm start` and open `http://localhost:3000`.
 
+## Local staging with Docker
+
+Docker Compose is available for a disposable PostgreSQL and application staging stack:
+
+1. Set at least `SESSION_SECRET` and `POSTGRES_PASSWORD` in the shell or in `.env`.
+2. Run `npm run staging:up`.
+3. Open `http://localhost:3000`.
+4. Run `npm run db:migrate` is automatic during container startup.
+5. Set `ADMIN_EMAIL` and `ADMIN_PASSWORD` in `.env` before starting, then create an administrator: `docker compose -f docker-compose.yml -f docker-compose.staging.yml exec app npm run admin:create`.
+6. Stop and remove containers with `npm run staging:down`. Add `-v` to the Docker command only if you intentionally want to erase the local staging database.
+
+The staging stack does not seed companies or vehicles. `docker-compose.staging.yml` explicitly disables test-data seeding. The local PostgreSQL volume may contain staging records; treat it as sensitive and never copy real vehicle data into it.
+
 No sample companies, vehicle records, users, or credentials are inserted by the migration. The first operator, including Mr. Biggs Towing and Automotive LLC, must submit genuine business and service-area details, then be approved by an administrator before public coverage or vehicle records appear.
 
 ## Included workflows
@@ -22,6 +35,7 @@ No sample companies, vehicle records, users, or credentials are inserted by the 
 - Create 30-day missing-vehicle alerts by plate/state or VIN. Matching records enter a durable PostgreSQL notification outbox.
 - Company owners submit an application and can check review status. After approval they can add facilities, create company-scoped team accounts, view team access, and deactivate/reactivate accounts. Deactivation revokes active sessions immediately; reactivated members must sign in again.
 - Owners, dispatchers, and drivers can submit tow events, upload up to five private JPEG/PNG/WebP evidence photos (5 MB each), and see inventory. Owners and dispatchers can update release status. Inventory queries always scope records by the signed-in company.
+- Inventory is served in 50-record keyset pages (up to 100 per request); drivers see only their own tow records. Driver photo access and upload authorization also verify tow ownership.
 - Administrators can approve, reject, or suspend companies and inspect the audit log and alert-delivery queue.
 - The service-area view uses only approved company coverage and facility records. Map markers are approximate state positions; county-level coverage is shown in the list. It does not expose vehicle locations.
 - The PWA caches only its static application shell. Search/API responses and private inventory are never cached by the service worker.

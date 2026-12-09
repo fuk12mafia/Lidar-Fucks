@@ -191,6 +191,9 @@ input::placeholder { color: #777; }
 .audit-list > div { align-items: start; }
 .audit-list small { min-width: 210px; text-align: right; }
 .inventory-item, .admin-company { display: flex; justify-content: space-between; align-items: center; gap: 14px; padding: 13px 0; border-bottom: 1px solid #303030; }
+.inventory-record { border-bottom: 1px solid #303030; }
+.inventory-record .inventory-item { border-bottom: 0; }
+.load-more-button { margin-top: 12px; }
 .inventory-item > div:first-child, .admin-company > div:first-child { display: flex; flex-direction: column; gap: 5px; }
 .inventory-item strong, .admin-company strong { font-size: 12px; }
 .inventory-item span, .admin-company span, .inventory-item small, .admin-company small { color: #a6a39d; font-size: 10px; }

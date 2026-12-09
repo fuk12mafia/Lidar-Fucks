@@ -381,3 +381,141 @@ test('company owners can deactivate only their own team and deactivation revokes
     await new Promise((resolve) => teamServer.close(resolve));
   }
 });
+
+test('driver inventory uses company-scoped keyset pagination and only includes the driver’s own tows', async () => {
+  const sessionSecret = 'v'.repeat(32);
+  const companyId = 'c1100000-0000-4000-8000-000000000001';
+  const driverId = 'd1100000-0000-4000-8000-000000000001';
+  const towIds = [
+    'e1100000-0000-4000-8000-000000000003',
+    'e1100000-0000-4000-8000-000000000002',
+    'e1100000-0000-4000-8000-000000000001',
+  ];
+  const dates = ['2026-12-09', '2026-12-08', '2026-12-07'];
+  const passwordHash = await hashPassword('correct horse battery staple');
+  let savedSessionHash;
+  const inventoryQueries = [];
+  let photoReadQuery;
+  let photoUploadQuery;
+  const pool = {
+    async query(sql, values = []) {
+      if (sql.includes('SELECT u.id, u.password_hash FROM users')) {
+        return { rows: [{ id: driverId, password_hash: passwordHash }] };
+      }
+      if (sql.includes('INSERT INTO auth_sessions')) {
+        savedSessionHash = values[0];
+        return { rows: [] };
+      }
+      if (sql.includes('FROM auth_sessions s')) {
+        return {
+          rows: [{
+            id: driverId,
+            company_id: companyId,
+            email: 'driver@example.com',
+            full_name: 'Driver',
+            role: 'driver',
+            active: true,
+            company_status: 'approved',
+            company_name: 'Operator',
+          }],
+        };
+      }
+      if (sql.includes('FROM tow_events t JOIN storage_facilities f')) {
+        inventoryQueries.push({ sql, values });
+        const cursorIndex = values.findIndex((value) => value === dates[1]);
+        const start = cursorIndex >= 0 ? 2 : 0;
+        const end = cursorIndex >= 0 ? 3 : 3;
+        return {
+          rows: towIds.slice(start, end).map((id, index) => {
+            const rowIndex = start + index;
+            return {
+              id,
+              tracking_number: `WTF-${String(rowIndex + 1).padStart(12, '0')}`,
+              license_plate: `TEST${rowIndex + 1}`,
+              registration_state: 'SC',
+              make: 'Test',
+              model: 'Vehicle',
+              county_name: 'Richland',
+              tow_date: dates[rowIndex],
+              release_status: 'awaiting_payment',
+              storage_rate_cents: 0,
+              facility_name: 'Test facility',
+              photos: [],
+            };
+          }),
+        };
+      }
+      if (sql.includes('FROM tow_photos p JOIN tow_events t')) {
+        photoReadQuery = { sql, values };
+        return { rows: [] };
+      }
+      throw new Error(`Unexpected SQL in driver inventory test: ${sql}`);
+    },
+    async connect() {
+      return {
+        async query(sql, values = []) {
+          if (sql === 'BEGIN' || sql === 'ROLLBACK') return { rowCount: 0, rows: [] };
+          if (sql.includes('SELECT id FROM tow_events')) {
+            photoUploadQuery = { sql, values };
+            return { rowCount: 0, rows: [] };
+          }
+          throw new Error(`Unexpected transactional SQL in driver inventory test: ${sql}`);
+        },
+        release() {},
+      };
+    },
+  };
+  const driverServer = createServer(createApp({ pool, sessionSecret }));
+  await new Promise((resolve) => driverServer.listen(0, '127.0.0.1', resolve));
+  const driverUrl = `http://127.0.0.1:${driverServer.address().port}`;
+  try {
+    const login = await fetch(`${driverUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'driver@example.com', password: 'correct horse battery staple' }),
+    });
+    const cookie = login.headers.get('set-cookie').split(';')[0];
+
+    const firstPage = await fetch(`${driverUrl}/api/company/inventory?limit=2`, { headers: { cookie } });
+    const firstResult = await firstPage.json();
+    assert.equal(firstPage.status, 200);
+    assert.equal(firstResult.inventory.length, 2);
+    assert.equal(firstResult.hasMore, true);
+    assert.deepEqual(firstResult.nextCursor, { beforeDate: dates[1], beforeId: towIds[1] });
+    assert.match(inventoryQueries[0].sql, /t\.company_id = \$1/);
+    assert.match(inventoryQueries[0].sql, /t\.created_by = \$2/);
+    assert.equal(inventoryQueries[0].values[0], companyId);
+    assert.equal(inventoryQueries[0].values[1], driverId);
+
+    const params = new URLSearchParams(firstResult.nextCursor);
+    const secondPage = await fetch(`${driverUrl}/api/company/inventory?limit=2&${params}`, { headers: { cookie } });
+    const secondResult = await secondPage.json();
+    assert.equal(secondPage.status, 200);
+    assert.equal(secondResult.inventory.length, 1);
+    assert.equal(secondResult.hasMore, false);
+    assert.equal(secondResult.nextCursor, null);
+    assert.match(inventoryQueries[1].sql, /\(t\.tow_date, t\.id\) < \(\$3::date, \$4::uuid\)/);
+    assert.equal(inventoryQueries[1].values[2], dates[1]);
+    assert.equal(inventoryQueries[1].values[3], towIds[1]);
+    assert.ok(savedSessionHash);
+
+    const privatePhotoId = 'f1100000-0000-4000-8000-000000000001';
+    const foreignTowPhoto = await fetch(`${driverUrl}/api/tows/${towIds[2]}/photos/${privatePhotoId}`, { headers: { cookie } });
+    assert.equal(foreignTowPhoto.status, 404);
+    assert.match(photoReadQuery.sql, /t\.created_by = \$5/);
+    assert.deepEqual(photoReadQuery.values.slice(2), [companyId, 'driver', driverId]);
+
+    const photoForm = new FormData();
+    photoForm.append('photos', new Blob([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])], { type: 'image/png' }), 'tow.png');
+    const foreignTowUpload = await fetch(`${driverUrl}/api/tows/${towIds[2]}/photos`, {
+      method: 'POST',
+      headers: { cookie },
+      body: photoForm,
+    });
+    assert.equal(foreignTowUpload.status, 404);
+    assert.match(photoUploadQuery.sql, /created_by = \$4/);
+    assert.deepEqual(photoUploadQuery.values, [towIds[2], companyId, 'driver', driverId]);
+  } finally {
+    await new Promise((resolve) => driverServer.close(resolve));
+  }
+});

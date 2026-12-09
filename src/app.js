@@ -535,6 +535,27 @@ export function createApp({
   });
 
   app.get('/api/company/inventory', requireUser, allowRoles(...roleForCompany), async (req, res, next) => {
+    const parsed = validate(z.object({
+      limit: z.coerce.number().int().min(1).max(100).default(50),
+      beforeDate: z.string().date().optional(),
+      beforeId: z.string().uuid().optional(),
+    }).refine((value) => Boolean(value.beforeDate) === Boolean(value.beforeId), {
+      message: 'Both cursor values are required.',
+    }), req.query);
+    if (parsed.error) return sendValidationError(res, parsed.error);
+    const values = [req.user.company_id];
+    let driverFilter = '';
+    let cursorFilter = '';
+    if (req.user.role === 'driver') {
+      values.push(req.user.id);
+      driverFilter = ` AND t.created_by = $${values.length}`;
+    }
+    if (parsed.data.beforeDate && parsed.data.beforeId) {
+      values.push(parsed.data.beforeDate, parsed.data.beforeId);
+      cursorFilter = ` AND (t.tow_date, t.id) < ($${values.length - 1}::date, $${values.length}::uuid)`;
+    }
+    values.push(parsed.data.limit + 1);
+    const limitParameter = values.length;
     try {
       const { rows } = await pool.query(
         `SELECT t.id, t.tracking_number, t.license_plate, t.registration_state, t.vin,
@@ -545,15 +566,27 @@ export function createApp({
                           FROM tow_photos p WHERE p.tow_event_id = t.id AND p.company_id = t.company_id), '[]'::json) AS photos
          FROM tow_events t JOIN storage_facilities f
            ON f.id = t.facility_id AND f.company_id = t.company_id
-         WHERE t.company_id = $1 AND t.release_status <> 'released'
-         ORDER BY t.tow_date DESC LIMIT 250`,
-        [req.user.company_id],
+         WHERE t.company_id = $1 AND t.release_status <> 'released'${driverFilter}${cursorFilter}
+         ORDER BY t.tow_date DESC, t.id DESC LIMIT $${limitParameter}`,
+        values,
       );
-      const inventory = rows.map((row) => ({
+      const hasMore = rows.length > parsed.data.limit;
+      const page = rows.slice(0, parsed.data.limit);
+      const inventory = page.map((row) => ({
         ...row,
         estimatedStorageCents: calculateStorageCharge(row.storage_rate_cents, (Date.now() - new Date(row.tow_date).getTime()) / 86400000),
       }));
-      res.json({ inventory });
+      const lastItem = page.at(-1);
+      res.json({
+        inventory,
+        hasMore,
+        nextCursor: hasMore && lastItem
+          ? {
+            beforeDate: new Date(lastItem.tow_date).toISOString().slice(0, 10),
+            beforeId: lastItem.id,
+          }
+          : null,
+      });
     } catch (error) {
       next(error);
     }
@@ -577,8 +610,9 @@ export function createApp({
       try {
         await client.query('BEGIN');
         const event = await client.query(
-          'SELECT id FROM tow_events WHERE id = $1 AND company_id = $2',
-          [req.params.id, req.user.company_id],
+          `SELECT id FROM tow_events
+           WHERE id = $1 AND company_id = $2 AND ($3 <> 'driver' OR created_by = $4)`,
+          [req.params.id, req.user.company_id, req.user.role, req.user.id],
         );
         if (!event.rowCount) {
           await client.query('ROLLBACK');
@@ -615,8 +649,9 @@ export function createApp({
         `SELECT p.mime_type, p.image_data
          FROM tow_photos p JOIN tow_events t
            ON t.id = p.tow_event_id AND t.company_id = p.company_id
-         WHERE p.id = $1 AND p.tow_event_id = $2 AND p.company_id = $3`,
-        [req.params.photoId, req.params.id, req.user.company_id],
+         WHERE p.id = $1 AND p.tow_event_id = $2 AND p.company_id = $3
+           AND ($4 <> 'driver' OR t.created_by = $5)`,
+        [req.params.photoId, req.params.id, req.user.company_id, req.user.role, req.user.id],
       );
       if (!rows[0]) return res.status(404).json({ error: 'Photo not found.' });
       res.set({ 'Content-Type': rows[0].mime_type, 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' });

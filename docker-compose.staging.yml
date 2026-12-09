@@ -1,0 +1,10 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      NODE_ENV: production
+      TEST_DATA_ALLOWED: "false"
+    ports:
+      - "3000:3000"

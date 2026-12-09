@@ -330,7 +330,7 @@ function companyPortalHtml(company, facilities, inventoryPage, billing, members,
     ${user.role === 'company_owner' && !isPending ? `<section class="portal-section">
       <div class="section-title-row"><h3>Team access</h3><span class="privacy-note">${members.length} team members</span></div>
       ${members.length ? `<div class="team-list">${members.map((member) => `<article class="team-member">
-        <div><strong>${escapeHtml(member.full_name)}</strong><span>${escapeHtml(member.email)}</span><small>${escapeHtml(member.role.replaceAll('_', ' '))} · ${escapeHtml(member.active ? 'Active' : 'Deactivated')}</small></div>
+        <div><strong>${escapeHtml(member.full_name)}</strong><span>${escapeHtml(member.email)}</span><small>${escapeHtml(member.role.replaceAll('_', ' '))} · ${escapeHtml(member.active ? 'Active' : 'Deactivated')}${['property_manager', 'law_enforcement'].includes(member.role) ? ` · ${member.partner_access_approved ? 'Partner access approved' : 'Awaiting administrator review'}` : ''}</small></div>
         <button class="button ${member.active ? 'button-outline' : 'button-dark'} button-small" data-user-active="${escapeHtml(member.id)}" data-next-active="${member.active ? 'false' : 'true'}" type="button">${member.active ? 'Deactivate' : 'Reactivate'}</button>
       </article>`).join('')}</div>` : '<p class="muted">No team members yet.</p>'}
       <h3>Add a team member</h3><form class="compact-form" data-form="add-user">
@@ -387,14 +387,15 @@ async function openPortal() {
     target.innerHTML = '<p class="muted">Loading your secure portal…</p>';
     openDialog($('#portal-dialog'));
     if (user.role === 'administrator') {
-      const [companiesData, auditData, alertData, fraudData, reportingData] = await Promise.all([
+      const [companiesData, auditData, alertData, fraudData, reportingData, partnerAccountsData] = await Promise.all([
         api('/api/admin/companies'),
         api('/api/admin/audit'),
         api('/api/admin/alerts'),
         api('/api/admin/fraud-events'),
         api('/api/admin/reporting'),
+        api('/api/admin/partner-access'),
       ]);
-      renderAdminPortal(companiesData.companies, auditData.auditLog, alertData.deliveryQueue, fraudData.fraudEvents, reportingData.reporting, target);
+      renderAdminPortal(companiesData.companies, auditData.auditLog, alertData.deliveryQueue, fraudData.fraudEvents, reportingData.reporting, partnerAccountsData.partnerAccounts, target);
       return;
     }
     const [companyData, facilitiesData, inventoryData, billingData, membersData, claimsData, incidentsData] = await Promise.all([
@@ -413,7 +414,7 @@ async function openPortal() {
   }
 }
 
-function renderAdminPortal(companies, auditLog, deliveryQueue, fraudEvents, reporting, target) {
+function renderAdminPortal(companies, auditLog, deliveryQueue, fraudEvents, reporting, partnerAccounts, target) {
   const notificationCount = deliveryQueue.reduce((sum, item) => sum + item.count, 0);
   target.innerHTML = `
     <div class="portal-header"><div><p class="eyebrow">NETWORK CONTROL</p><h2>Administrator command center</h2></div>
@@ -439,6 +440,17 @@ function renderAdminPortal(companies, auditLog, deliveryQueue, fraudEvents, repo
         <div><strong>${escapeHtml(company.legal_name)}</strong><span>${escapeHtml(company.owner_name)} · ${escapeHtml(company.contact_email)} · ${escapeHtml(company.phone)}</span><small>${company.service_areas.map((area) => `${escapeHtml(area.county)}, ${escapeHtml(area.state)}`).join(' · ') || 'No service areas'}</small><span class="status-chip">${escapeHtml(company.status)}</span><small>Membership: ${escapeHtml(company.membership_tier)} · ${escapeHtml(company.membership_status)}</small>${company.review_note ? `<p>${escapeHtml(company.review_note)}</p>` : ''}</div>
         <div class="admin-actions">${company.status !== 'approved' ? `<button class="button button-orange button-small" data-review="${escapeHtml(company.id)}" data-status="approved">Approve</button>` : ''}${company.status !== 'rejected' ? `<button class="button button-outline button-small" data-review="${escapeHtml(company.id)}" data-status="rejected">Reject</button>` : ''}</div>
       </article>`).join('')}</div>` : '<p class="muted">No company applications have been submitted.</p>'}
+    </section>
+    <section class="portal-section"><div class="section-title-row"><h3>Partner account access</h3><span class="privacy-note">${partnerAccounts.filter((account) => !account.partner_access_approved).length} pending review</span></div>
+      <p class="form-hint">Review property-manager and law-enforcement accounts before they can use partner workflows. Approval is an internal review, not external identity verification.</p>
+      ${partnerAccounts.length ? `<div class="admin-list">${partnerAccounts.map((account) => `<article class="admin-company">
+        <div><strong>${escapeHtml(account.full_name)} · ${escapeHtml(account.role.replaceAll('_', ' '))}</strong><span>${escapeHtml(account.email)} · ${escapeHtml(account.company_name)}</span>
+          <small>Created ${escapeHtml(new Date(account.created_at).toLocaleDateString())}</small>
+          <span class="status-chip">${account.partner_access_approved ? 'access approved' : 'awaiting review'}</span>
+          ${account.partner_access_review_note ? `<p>${escapeHtml(account.partner_access_review_note)}</p>` : ''}
+        </div>
+        <div class="admin-actions"><button class="button ${account.partner_access_approved ? 'button-outline' : 'button-orange'} button-small" data-partner-access="${escapeHtml(account.id)}" data-approved="${account.partner_access_approved ? 'false' : 'true'}" type="button">${account.partner_access_approved ? 'Revoke access' : 'Approve access'}</button></div>
+      </article>`).join('')}</div>` : '<p class="muted">No partner accounts have been created.</p>'}
     </section>
     <section class="portal-section"><h3>Missing vehicle alerts</h3>
       ${notificationCount ? `<div class="coverage-list">${deliveryQueue.map((item) => `<div class="coverage-row"><span><strong>${escapeHtml(item.status)}</strong></span><span>${item.count} notifications</span></div>`).join('')}</div>` : '<p class="muted">No matching alert notifications are queued.</p>'}
@@ -569,49 +581,6 @@ document.addEventListener('click', async (event) => {
       toast('A review note of at least 3 characters is required.', true);
       return;
     }
-    const propertyReview = event.target.closest('[data-property-status]');
-    if (propertyReview) {
-      const status = propertyReview.dataset.nextStatus;
-      const reviewNote = window.prompt(status === 'accepted' ? 'Acceptance note:' : 'Decline reason:', '');
-      if (!reviewNote || reviewNote.trim().length < 3) {
-        toast('A review note of at least 3 characters is required.', true);
-        return;
-      }
-      const fraudReview = event.target.closest('[data-fraud-status]');
-      if (fraudReview) {
-        const status = fraudReview.dataset.nextStatus;
-        const reviewNote = window.prompt(
-          status === 'confirmed'
-            ? 'Confirmation findings:'
-            : status === 'cleared'
-              ? 'Reason for clearing this event:'
-              : 'Investigation note:',
-          '',
-        );
-        if (!reviewNote || reviewNote.trim().length < 3) {
-          toast('A review note of at least 3 characters is required.', true);
-          return;
-        }
-        try {
-          await api(`/api/admin/fraud-events/${fraudReview.dataset.fraudStatus}/status`, {
-            method: 'PATCH',
-            body: JSON.stringify({ status, reviewNote }),
-          });
-          await openPortal();
-          toast(`Fraud event marked ${status}.`);
-        } catch (error) { toast(error.message, true); }
-        return;
-      }
-      try {
-        await api(`/api/property/incidents/${propertyReview.dataset.propertyStatus}/status`, {
-          method: 'PATCH',
-          body: JSON.stringify({ status, reviewNote }),
-        });
-        await openPortal();
-        toast(`Property incident ${status}.`);
-      } catch (error) { toast(error.message, true); }
-      return;
-    }
     try {
       await api(`/api/company/recovery-claims/${claimReview.dataset.claimStatus}/status`, {
         method: 'PATCH',
@@ -619,6 +588,67 @@ document.addEventListener('click', async (event) => {
       });
       await openPortal();
       toast(`Recovery claim ${status.replaceAll('_', ' ')}.`);
+    } catch (error) { toast(error.message, true); }
+    return;
+  }
+  const propertyReview = event.target.closest('[data-property-status]');
+  if (propertyReview) {
+    const status = propertyReview.dataset.nextStatus;
+    const reviewNote = window.prompt(status === 'accepted' ? 'Acceptance note:' : 'Decline reason:', '');
+    if (!reviewNote || reviewNote.trim().length < 3) {
+      toast('A review note of at least 3 characters is required.', true);
+      return;
+    }
+    try {
+      await api(`/api/property/incidents/${propertyReview.dataset.propertyStatus}/status`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status, reviewNote }),
+      });
+      await openPortal();
+      toast(`Property incident ${status}.`);
+    } catch (error) { toast(error.message, true); }
+    return;
+  }
+  const fraudReview = event.target.closest('[data-fraud-status]');
+  if (fraudReview) {
+    const status = fraudReview.dataset.nextStatus;
+    const reviewNote = window.prompt(
+      status === 'confirmed'
+        ? 'Confirmation findings:'
+        : status === 'cleared'
+          ? 'Reason for clearing this event:'
+          : 'Investigation note:',
+      '',
+    );
+    if (!reviewNote || reviewNote.trim().length < 3) {
+      toast('A review note of at least 3 characters is required.', true);
+      return;
+    }
+    try {
+      await api(`/api/admin/fraud-events/${fraudReview.dataset.fraudStatus}/status`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status, reviewNote }),
+      });
+      await openPortal();
+      toast(`Fraud event marked ${status}.`);
+    } catch (error) { toast(error.message, true); }
+    return;
+  }
+  const partnerAccess = event.target.closest('[data-partner-access]');
+  if (partnerAccess) {
+    const approved = partnerAccess.dataset.approved === 'true';
+    const reviewNote = window.prompt(approved ? 'Why should this account receive partner access?' : 'Why is partner access being revoked?', '');
+    if (!reviewNote || reviewNote.trim().length < 3) {
+      toast('A review note of at least 3 characters is required.', true);
+      return;
+    }
+    try {
+      await api(`/api/admin/partner-access/${partnerAccess.dataset.partnerAccess}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ approved, reviewNote }),
+      });
+      await openPortal();
+      toast(approved ? 'Partner access approved.' : 'Partner access revoked; active sessions were ended.');
     } catch (error) { toast(error.message, true); }
     return;
   }

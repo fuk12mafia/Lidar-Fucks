@@ -156,6 +156,7 @@ export function createApp({
     try {
       const { rows } = await pool.query(
         `SELECT u.id, u.company_id, u.email, u.full_name, u.role, u.active,
+                u.partner_access_approved,
                 c.status AS company_status, c.legal_name AS company_name
          FROM auth_sessions s
          JOIN users u ON u.id = s.user_id
@@ -164,6 +165,10 @@ export function createApp({
         [hashSessionToken(token, sessionSecret)],
       );
       if (!rows[0]) return res.status(401).json({ error: 'Session expired. Sign in again.' });
+      if (['property_manager', 'law_enforcement'].includes(rows[0].role)
+        && !rows[0].partner_access_approved) {
+        return res.status(403).json({ error: 'Partner access is awaiting administrator review.' });
+      }
       req.user = rows[0];
       next();
     } catch (error) {
@@ -256,13 +261,18 @@ export function createApp({
     if (parsed.error) return sendValidationError(res, parsed.error);
     try {
       const { rows } = await pool.query(
-        `SELECT u.id, u.password_hash FROM users u WHERE u.email = $1 AND u.active = true`,
+        `SELECT u.id, u.password_hash, u.role, u.partner_access_approved
+         FROM users u WHERE u.email = $1 AND u.active = true`,
         [parsed.data.email],
       );
       const found = rows[0];
       const passwordHash = found?.password_hash ?? 'scrypt$00000000000000000000000000000000$' + '00'.repeat(64);
       const passwordMatches = await verifyPassword(parsed.data.password, passwordHash);
       if (!found || !passwordMatches) return res.status(401).json({ error: 'Email or password is incorrect.' });
+      if (['property_manager', 'law_enforcement'].includes(found.role)
+        && !found.partner_access_approved) {
+        return res.status(403).json({ error: 'Partner access is awaiting administrator review.' });
+      }
       const token = createSessionToken();
       await pool.query(
         `INSERT INTO auth_sessions (token_hash, user_id, expires_at)
@@ -1206,11 +1216,23 @@ export function createApp({
     try {
       const passwordHash = await hashPassword(parsed.data.password);
       const { rows } = await pool.query(
-        `INSERT INTO users (company_id, email, password_hash, full_name, role)
-         VALUES ($1, $2, $3, $4, $5) RETURNING id, email, full_name, role`,
-        [req.user.company_id, parsed.data.email, passwordHash, parsed.data.fullName, parsed.data.role],
+        `INSERT INTO users
+           (company_id, email, password_hash, full_name, role, partner_access_approved)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         RETURNING id, email, full_name, role, partner_access_approved`,
+        [
+          req.user.company_id,
+          parsed.data.email,
+          passwordHash,
+          parsed.data.fullName,
+          parsed.data.role,
+          !['property_manager', 'law_enforcement'].includes(parsed.data.role),
+        ],
       );
-      await audit(req.user, 'user.created', 'user', rows[0].id, { role: rows[0].role });
+      await audit(req.user, 'user.created', 'user', rows[0].id, {
+        role: rows[0].role,
+        partnerAccessApproved: rows[0].partner_access_approved,
+      });
       res.status(201).json({ user: rows[0] });
     } catch (error) {
       if (error.code === '23505') return res.status(409).json({ error: 'An account already uses that email address.' });
@@ -1221,7 +1243,8 @@ export function createApp({
   app.get('/api/company/users', requireUser, allowRoles('company_owner'), requireApprovedCompany, async (req, res, next) => {
     try {
       const { rows } = await pool.query(
-        `SELECT id, full_name, email, role, active, created_at
+        `SELECT id, full_name, email, role, active, created_at,
+                partner_access_approved, partner_access_reviewed_at, partner_access_review_note
          FROM users
          WHERE company_id = $1 AND role <> 'company_owner'
          ORDER BY created_at`,
@@ -1290,6 +1313,66 @@ export function createApp({
       res.json({ companies: rows });
     } catch (error) {
       next(error);
+    }
+  });
+
+  app.get('/api/admin/partner-access', requireUser, allowRoles('administrator'), async (_req, res, next) => {
+    try {
+      const { rows } = await pool.query(
+        `SELECT u.id, u.full_name, u.email, u.role, u.partner_access_approved,
+                u.partner_access_reviewed_at, u.partner_access_review_note, u.created_at,
+                c.id AS company_id, c.legal_name AS company_name
+         FROM users u
+         JOIN companies c ON c.id = u.company_id
+         WHERE u.role IN ('property_manager', 'law_enforcement')
+         ORDER BY u.partner_access_approved ASC, u.created_at DESC`,
+      );
+      res.json({ partnerAccounts: rows });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.patch('/api/admin/partner-access/:id', requireUser, allowRoles('administrator'), async (req, res, next) => {
+    const userId = z.string().uuid().safeParse(req.params.id);
+    if (!userId.success) return sendValidationError(res, 'Choose a valid partner account.');
+    const parsed = validate(z.object({
+      approved: z.boolean(),
+      reviewNote: z.string().trim().min(3).max(500),
+    }), req.body);
+    if (parsed.error) return sendValidationError(res, parsed.error);
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows } = await client.query(
+        `UPDATE users SET partner_access_approved = $1, partner_access_reviewed_at = now(),
+           partner_access_reviewed_by = $2, partner_access_review_note = $3
+         WHERE id = $4 AND role IN ('property_manager', 'law_enforcement')
+         RETURNING id, company_id, role, partner_access_approved`,
+        [parsed.data.approved, req.user.id, parsed.data.reviewNote, userId.data],
+      );
+      if (!rows[0]) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ error: 'Partner account not found.' });
+      }
+      await client.query('DELETE FROM auth_sessions WHERE user_id = $1', [userId.data]);
+      await client.query(
+        `INSERT INTO audit_log (actor_id, company_id, action, entity_type, entity_id, details)
+         VALUES ($1, $2, 'partner_access.reviewed', 'user', $3, $4)`,
+        [
+          req.user.id,
+          rows[0].company_id,
+          rows[0].id,
+          JSON.stringify({ role: rows[0].role, approved: parsed.data.approved, reviewNote: parsed.data.reviewNote }),
+        ],
+      );
+      await client.query('COMMIT');
+      res.json({ partnerAccount: rows[0] });
+    } catch (error) {
+      await client.query('ROLLBACK');
+      next(error);
+    } finally {
+      client.release();
     }
   });
 

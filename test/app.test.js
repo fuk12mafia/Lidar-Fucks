@@ -106,7 +106,7 @@ test('login creates an opaque session and inventory reads stay company-scoped', 
   let inventoryCompanyId;
   const pool = {
     async query(sql, values = []) {
-      if (sql.includes('SELECT u.id, u.password_hash FROM users')) {
+      if (sql.includes('SELECT u.id, u.password_hash')) {
         return { rows: values[0] === 'owner@example.com' ? [{ id: userId, password_hash: passwordHash }] : [] };
       }
       if (sql.includes('INSERT INTO auth_sessions')) {
@@ -166,7 +166,7 @@ test('company subscription checkout uses the configured plan price, not caller i
   let userRole = 'company_owner';
   const pool = {
     async query(sql, values = []) {
-      if (sql.includes('SELECT u.id, u.password_hash FROM users')) {
+      if (sql.includes('SELECT u.id, u.password_hash')) {
         return { rows: [{ id: userId, password_hash: passwordHash }] };
       }
       if (sql.includes('INSERT INTO auth_sessions')) {
@@ -282,14 +282,32 @@ test('company owners can deactivate only their own team and deactivation revokes
   let employeeActive = true;
   let revokedForUser = null;
   let updateCompanyId = null;
+  let partnerAccessApproved;
+  let createdUserAudit;
 
   const pool = {
     async query(sql, values = []) {
-      if (sql.includes('SELECT u.id, u.password_hash FROM users')) {
+      if (sql.includes('SELECT u.id, u.password_hash')) {
         return { rows: [{ id: ownerId, password_hash: passwordHash }] };
       }
       if (sql.includes('INSERT INTO auth_sessions')) {
         savedSessionHash = values[0];
+        return { rows: [] };
+      }
+      if (sql.includes('INSERT INTO users')) {
+        partnerAccessApproved = values[5];
+        return {
+          rows: [{
+            id: 'e3100000-0000-4000-8000-000000000001',
+            email: values[1],
+            full_name: values[3],
+            role: values[4],
+            partner_access_approved: values[5],
+          }],
+        };
+      }
+      if (sql.includes('INSERT INTO audit_log')) {
+        createdUserAudit = values;
         return { rows: [] };
       }
       if (sql.includes('FROM auth_sessions s')) {
@@ -360,6 +378,21 @@ test('company owners can deactivate only their own team and deactivation revokes
     assert.equal(list.status, 200);
     assert.equal((await list.json()).users[0].id, employeeId);
 
+    const partner = await fetch(`${teamUrl}/api/company/users`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        fullName: 'Partner Officer',
+        email: 'officer@example.com',
+        password: 'temporary-password-123',
+        role: 'law_enforcement',
+      }),
+    });
+    assert.equal(partner.status, 201);
+    assert.equal((await partner.json()).user.partner_access_approved, false);
+    assert.equal(partnerAccessApproved, false);
+    assert.equal(JSON.parse(createdUserAudit[5]).partnerAccessApproved, false);
+
     const deactivated = await fetch(`${teamUrl}/api/company/users/${employeeId}/active`, {
       method: 'PATCH',
       headers: { cookie, 'content-type': 'application/json' },
@@ -399,7 +432,7 @@ test('driver inventory uses company-scoped keyset pagination and only includes t
   let photoUploadQuery;
   const pool = {
     async query(sql, values = []) {
-      if (sql.includes('SELECT u.id, u.password_hash FROM users')) {
+      if (sql.includes('SELECT u.id, u.password_hash')) {
         return { rows: [{ id: driverId, password_hash: passwordHash }] };
       }
       if (sql.includes('INSERT INTO auth_sessions')) {
@@ -601,13 +634,15 @@ test('property incidents are company-scoped and law lookup is limited to authori
   let role = 'property_manager';
   const pool = {
     async query(sql, values = []) {
-      if (sql.includes('SELECT u.id, u.password_hash FROM users')) {
+      if (sql.includes('SELECT u.id, u.password_hash')) {
         return {
           rows: [{
             id: role === 'property_manager'
               ? 'd1100000-0000-4000-8000-000000000001'
               : 'd2100000-0000-4000-8000-000000000001',
             password_hash: await hashPassword('correct horse battery staple'),
+            role,
+            partner_access_approved: true,
           }],
         };
       }
@@ -623,6 +658,7 @@ test('property incidents are company-scoped and law lookup is limited to authori
             full_name: role,
             role,
             active: true,
+            partner_access_approved: true,
             company_status: 'approved',
             company_name: 'Operator',
           }],
@@ -715,6 +751,7 @@ test('property incidents are company-scoped and law lookup is limited to authori
             full_name: 'Law Enforcement',
             role: 'law_enforcement',
             active: true,
+            partner_access_approved: true,
             company_status: 'approved',
             company_name: 'Operator',
           }],
@@ -733,6 +770,147 @@ test('property incidents are company-scoped and law lookup is limited to authori
   }
 });
 
+test('partner accounts cannot sign in until an administrator approves access', async () => {
+  const sessionSecret = 'r'.repeat(32);
+  const userId = 'd3100000-0000-4000-8000-000000000001';
+  const passwordHash = await hashPassword('correct horse battery staple');
+  let sessionCreated = false;
+  const pool = {
+    async query(sql) {
+      if (sql.includes('SELECT u.id, u.password_hash')) {
+        return {
+          rows: [{
+            id: userId,
+            password_hash: passwordHash,
+            role: 'law_enforcement',
+            partner_access_approved: false,
+          }],
+        };
+      }
+      if (sql.includes('INSERT INTO auth_sessions')) {
+        sessionCreated = true;
+        return { rows: [] };
+      }
+      throw new Error(`Unexpected SQL in partner approval test: ${sql}`);
+    },
+  };
+  const partnerServer = createServer(createApp({ pool, sessionSecret }));
+  await new Promise((resolve) => partnerServer.listen(0, '127.0.0.1', resolve));
+  try {
+    const response = await fetch(`http://127.0.0.1:${partnerServer.address().port}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'officer@example.com', password: 'correct horse battery staple' }),
+    });
+    assert.equal(response.status, 403);
+    assert.match((await response.json()).error, /awaiting administrator review/);
+    assert.equal(sessionCreated, false);
+  } finally {
+    await new Promise((resolve) => partnerServer.close(resolve));
+  }
+});
+
+test('administrator partner-access reviews are audited and revoke active sessions', async () => {
+  const sessionSecret = 's'.repeat(32);
+  const adminId = 'd4100000-0000-4000-8000-000000000001';
+  const partnerId = 'd5100000-0000-4000-8000-000000000001';
+  const companyId = 'c2100000-0000-4000-8000-000000000001';
+  const passwordHash = await hashPassword('correct horse battery staple');
+  const auditEvents = [];
+  let accessValues;
+  let deletedSessions = 0;
+  const pool = {
+    async query(sql) {
+      if (sql.includes('SELECT u.id, u.password_hash')) {
+        return {
+          rows: [{
+            id: adminId,
+            password_hash: passwordHash,
+            role: 'administrator',
+            partner_access_approved: true,
+          }],
+        };
+      }
+      if (sql.includes('INSERT INTO auth_sessions')) return { rows: [] };
+      if (sql.includes('FROM auth_sessions s')) {
+        return {
+          rows: [{
+            id: adminId,
+            company_id: null,
+            email: 'admin@example.com',
+            full_name: 'Administrator',
+            role: 'administrator',
+            active: true,
+            partner_access_approved: true,
+            company_status: null,
+            company_name: null,
+          }],
+        };
+      }
+      throw new Error(`Unexpected SQL in partner-access review test: ${sql}`);
+    },
+    async connect() {
+      return {
+        async query(sql, values = []) {
+          if (['BEGIN', 'COMMIT', 'ROLLBACK'].includes(sql)) return { rowCount: 0, rows: [] };
+          if (sql.includes('UPDATE users SET partner_access_approved')) {
+            accessValues = values;
+            return {
+              rowCount: 1,
+              rows: [{
+                id: partnerId,
+                company_id: companyId,
+                role: 'property_manager',
+                partner_access_approved: values[0],
+              }],
+            };
+          }
+          if (sql.includes('DELETE FROM auth_sessions')) {
+            deletedSessions += 1;
+            assert.equal(values[0], partnerId);
+            return { rowCount: 1, rows: [] };
+          }
+          if (sql.includes('INSERT INTO audit_log')) {
+            auditEvents.push({ sql, values });
+            return { rowCount: 1, rows: [] };
+          }
+          throw new Error(`Unexpected transactional SQL in partner-access review test: ${sql}`);
+        },
+        release() {},
+      };
+    },
+  };
+  const adminServer = createServer(createApp({ pool, sessionSecret }));
+  await new Promise((resolve) => adminServer.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${adminServer.address().port}`;
+  try {
+    const login = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'admin@example.com', password: 'correct horse battery staple' }),
+    });
+    const cookie = login.headers.get('set-cookie').split(';')[0];
+    const approval = await fetch(`${baseUrl}/api/admin/partner-access/${partnerId}`, {
+      method: 'PATCH',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ approved: true, reviewNote: 'Agency credentials reviewed' }),
+    });
+    assert.equal(approval.status, 200);
+    assert.equal((await approval.json()).partnerAccount.partner_access_approved, true);
+    assert.equal(accessValues[0], true);
+    assert.equal(deletedSessions, 1);
+    assert.equal(auditEvents.length, 1);
+    assert.match(auditEvents[0].sql, /partner_access\.reviewed/);
+    assert.deepEqual(JSON.parse(auditEvents[0].values[3]), {
+      role: 'property_manager',
+      approved: true,
+      reviewNote: 'Agency credentials reviewed',
+    });
+  } finally {
+    await new Promise((resolve) => adminServer.close(resolve));
+  }
+});
+
 test('possible duplicate tow submissions create a fraud review event without blocking the tow', async () => {
   const sessionSecret = 'y'.repeat(32);
   const companyId = 'c1100000-0000-4000-8000-000000000001';
@@ -743,7 +921,7 @@ test('possible duplicate tow submissions create a fraud review event without blo
   let fraudCreated = false;
   const pool = {
     async query(sql, values = []) {
-      if (sql.includes('SELECT u.id, u.password_hash FROM users')) {
+      if (sql.includes('SELECT u.id, u.password_hash')) {
         return { rows: [{ id: ownerId, password_hash: passwordHash }] };
       }
       if (sql.includes('INSERT INTO auth_sessions')) {
@@ -837,7 +1015,7 @@ test('administrator reporting and CSV export use aggregate counts only', async (
   let savedSessionHash;
   const pool = {
     async query(sql, values = []) {
-      if (sql.includes('SELECT u.id, u.password_hash FROM users')) {
+      if (sql.includes('SELECT u.id, u.password_hash')) {
         return { rows: [{ id: adminId, password_hash: passwordHash }] };
       }
       if (sql.includes('INSERT INTO auth_sessions')) {
@@ -957,7 +1135,7 @@ test('authenticated password change rejects the wrong password and revokes other
   let deleteAllSessions = false;
   const pool = {
     async query(sql, values = []) {
-      if (sql.includes('SELECT u.id, u.password_hash FROM users')) {
+      if (sql.includes('SELECT u.id, u.password_hash')) {
         return { rows: [{ id: userId, password_hash: passwordHash }] };
       }
       if (sql.includes('INSERT INTO auth_sessions')) {

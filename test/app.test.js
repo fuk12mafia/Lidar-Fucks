@@ -829,3 +829,79 @@ test('possible duplicate tow submissions create a fraud review event without blo
     await new Promise((resolve) => towServer.close(resolve));
   }
 });
+
+test('administrator reporting and CSV export use aggregate counts only', async () => {
+  const sessionSecret = 'z'.repeat(32);
+  const adminId = 'd3100000-0000-4000-8000-000000000001';
+  const passwordHash = await hashPassword('correct horse battery staple');
+  let savedSessionHash;
+  const pool = {
+    async query(sql, values = []) {
+      if (sql.includes('SELECT u.id, u.password_hash FROM users')) {
+        return { rows: [{ id: adminId, password_hash: passwordHash }] };
+      }
+      if (sql.includes('INSERT INTO auth_sessions')) {
+        savedSessionHash = values[0];
+        return { rows: [] };
+      }
+      if (sql.includes('FROM auth_sessions s')) {
+        return savedSessionHash === values[0] ? {
+          rows: [{
+            id: adminId,
+            company_id: null,
+            email: 'admin@example.com',
+            full_name: 'Administrator',
+            role: 'administrator',
+            active: true,
+            company_status: null,
+            company_name: null,
+          }],
+        } : { rows: [] };
+      }
+      if (sql.includes('FROM companies GROUP BY status')) {
+        return { rows: [{ status: 'approved', count: 3 }, { status: 'pending', count: 2 }] };
+      }
+      if (sql.includes('FROM tow_events') && sql.includes('last_30_days')) {
+        return { rows: [{ total: 18, last_30_days: 7, released: 12 }] };
+      }
+      if (sql.includes('FROM recovery_claims GROUP BY status')) {
+        return { rows: [{ status: 'submitted', count: 4 }] };
+      }
+      if (sql.includes('FROM property_tow_requests GROUP BY status')) {
+        return { rows: [{ status: 'accepted', count: 5 }] };
+      }
+      if (sql.includes('FROM fraud_events GROUP BY status')) {
+        return { rows: [{ status: 'open', count: 2 }] };
+      }
+      throw new Error(`Unexpected SQL in reporting test: ${sql}`);
+    },
+  };
+  const reportServer = createServer(createApp({ pool, sessionSecret }));
+  await new Promise((resolve) => reportServer.listen(0, '127.0.0.1', resolve));
+  const reportUrl = `http://127.0.0.1:${reportServer.address().port}`;
+  try {
+    const login = await fetch(`${reportUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'admin@example.com', password: 'correct horse battery staple' }),
+    });
+    const cookie = login.headers.get('set-cookie').split(';')[0];
+
+    const reporting = await fetch(`${reportUrl}/api/admin/reporting`, { headers: { cookie } });
+    assert.equal(reporting.status, 200);
+    const body = await reporting.json();
+    assert.equal(body.reporting.tows.total, 18);
+    assert.equal(body.reporting.companiesByStatus[0].count, 3);
+    assert.equal(body.reporting.claimsByStatus[0].status, 'submitted');
+
+    const csv = await fetch(`${reportUrl}/api/admin/reporting.csv`, { headers: { cookie } });
+    assert.equal(csv.status, 200);
+    assert.match(csv.headers.get('content-type'), /^text\/csv/);
+    const csvBody = await csv.text();
+    assert.match(csvBody, /"category","status","count"/);
+    assert.match(csvBody, /"tows","total","18"/);
+    assert.doesNotMatch(csvBody, /license_plate|vin|facility_address/i);
+  } finally {
+    await new Promise((resolve) => reportServer.close(resolve));
+  }
+});

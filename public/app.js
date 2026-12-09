@@ -361,13 +361,14 @@ async function openPortal() {
     target.innerHTML = '<p class="muted">Loading your secure portal…</p>';
     openDialog($('#portal-dialog'));
     if (user.role === 'administrator') {
-      const [companiesData, auditData, alertData, fraudData] = await Promise.all([
+      const [companiesData, auditData, alertData, fraudData, reportingData] = await Promise.all([
         api('/api/admin/companies'),
         api('/api/admin/audit'),
         api('/api/admin/alerts'),
         api('/api/admin/fraud-events'),
+        api('/api/admin/reporting'),
       ]);
-      renderAdminPortal(companiesData.companies, auditData.auditLog, alertData.deliveryQueue, fraudData.fraudEvents, target);
+      renderAdminPortal(companiesData.companies, auditData.auditLog, alertData.deliveryQueue, fraudData.fraudEvents, reportingData.reporting, target);
       return;
     }
     const [companyData, facilitiesData, inventoryData, billingData, membersData, claimsData, incidentsData] = await Promise.all([
@@ -386,11 +387,22 @@ async function openPortal() {
   }
 }
 
-function renderAdminPortal(companies, auditLog, deliveryQueue, fraudEvents, target) {
+function renderAdminPortal(companies, auditLog, deliveryQueue, fraudEvents, reporting, target) {
   const notificationCount = deliveryQueue.reduce((sum, item) => sum + item.count, 0);
   target.innerHTML = `
     <div class="portal-header"><div><p class="eyebrow">NETWORK CONTROL</p><h2>Administrator command center</h2></div>
       <button class="button button-outline" data-action="logout" type="button">Sign out</button></div>
+    <section class="portal-section"><div class="section-title-row"><h3>Network reporting</h3><button class="button button-dark button-small" data-download-report type="button">Download CSV</button></div>
+      <div class="report-grid">
+        <div><span>COMPANIES</span><strong>${companies.length}</strong></div>
+        <div><span>TOW RECORDS</span><strong>${reporting.tows.total}</strong></div>
+        <div><span>TOWS · 30 DAYS</span><strong>${reporting.tows.last_30_days}</strong></div>
+        <div><span>RELEASED VEHICLES</span><strong>${reporting.tows.released}</strong></div>
+        <div><span>RECOVERY CLAIMS</span><strong>${reporting.claimsByStatus.reduce((sum, row) => sum + row.count, 0)}</strong></div>
+        <div><span>FRAUD EVENTS</span><strong>${reporting.fraudByStatus.reduce((sum, row) => sum + row.count, 0)}</strong></div>
+      </div>
+      <p class="form-hint">Snapshot generated ${escapeHtml(new Date(reporting.generatedAt).toLocaleString())}. The CSV contains aggregate counts, not individual vehicle records.</p>
+    </section>
     <section class="portal-section"><div class="section-title-row"><h3>Company applications</h3><span class="privacy-note">${companies.length} records</span></div>
       ${companies.length ? `<div class="admin-list">${companies.map((company) => `<article class="admin-company">
         <div><strong>${escapeHtml(company.legal_name)}</strong><span>${escapeHtml(company.owner_name)} · ${escapeHtml(company.contact_email)} · ${escapeHtml(company.phone)}</span><small>${company.service_areas.map((area) => `${escapeHtml(area.county)}, ${escapeHtml(area.state)}`).join(' · ') || 'No service areas'}</small><span class="status-chip">${escapeHtml(company.status)}</span><small>Membership: ${escapeHtml(company.membership_tier)} · ${escapeHtml(company.membership_status)}</small>${company.review_note ? `<p>${escapeHtml(company.review_note)}</p>` : ''}</div>
@@ -486,6 +498,23 @@ document.addEventListener('click', async (event) => {
       await api('/api/auth/logout', { method: 'POST' });
       closeDialog($('#portal-dialog'));
       toast('You have signed out.');
+    } catch (error) { toast(error.message, true); }
+    return;
+  }
+  if (event.target.closest('[data-download-report]')) {
+    try {
+      const response = await fetch('/api/admin/reporting.csv', { credentials: 'same-origin' });
+      if (!response.ok) throw new Error('The network report could not be downloaded.');
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'wtf-towed-network-report.csv';
+      document.body.append(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      toast('Aggregate network report downloaded.');
     } catch (error) { toast(error.message, true); }
     return;
   }

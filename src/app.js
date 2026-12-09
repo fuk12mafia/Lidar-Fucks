@@ -1243,6 +1243,65 @@ export function createApp({
     }
   });
 
+  app.get('/api/admin/reporting', requireUser, allowRoles('administrator'), async (_req, res, next) => {
+    try {
+      const [companies, tows, claims, incidents, fraud] = await Promise.all([
+        pool.query(`SELECT status, COUNT(*)::int AS count FROM companies GROUP BY status ORDER BY status`),
+        pool.query(`SELECT COUNT(*)::int AS total,
+                           COUNT(*) FILTER (WHERE tow_date >= current_date - INTERVAL '30 days')::int AS last_30_days,
+                           COUNT(*) FILTER (WHERE release_status = 'released')::int AS released
+                    FROM tow_events`),
+        pool.query(`SELECT status, COUNT(*)::int AS count FROM recovery_claims GROUP BY status ORDER BY status`),
+        pool.query(`SELECT status, COUNT(*)::int AS count FROM property_tow_requests GROUP BY status ORDER BY status`),
+        pool.query(`SELECT status, COUNT(*)::int AS count FROM fraud_events GROUP BY status ORDER BY status`),
+      ]);
+      res.json({
+        reporting: {
+          companiesByStatus: companies.rows,
+          tows: tows.rows[0],
+          claimsByStatus: claims.rows,
+          propertyIncidentsByStatus: incidents.rows,
+          fraudByStatus: fraud.rows,
+          generatedAt: new Date().toISOString(),
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.get('/api/admin/reporting.csv', requireUser, allowRoles('administrator'), async (_req, res, next) => {
+    try {
+      const [companies, tows, claims, incidents, fraud] = await Promise.all([
+        pool.query(`SELECT status, COUNT(*)::int AS count FROM companies GROUP BY status ORDER BY status`),
+        pool.query(`SELECT COUNT(*)::int AS total,
+                           COUNT(*) FILTER (WHERE tow_date >= current_date - INTERVAL '30 days')::int AS last_30_days,
+                           COUNT(*) FILTER (WHERE release_status = 'released')::int AS released
+                    FROM tow_events`),
+        pool.query(`SELECT status, COUNT(*)::int AS count FROM recovery_claims GROUP BY status ORDER BY status`),
+        pool.query(`SELECT status, COUNT(*)::int AS count FROM property_tow_requests GROUP BY status ORDER BY status`),
+        pool.query(`SELECT status, COUNT(*)::int AS count FROM fraud_events GROUP BY status ORDER BY status`),
+      ]);
+      const rows = [['category', 'status', 'count']];
+      for (const row of companies.rows) rows.push(['companies', row.status, row.count]);
+      rows.push(['tows', 'total', tows.rows[0].total]);
+      rows.push(['tows', 'last_30_days', tows.rows[0].last_30_days]);
+      rows.push(['tows', 'released', tows.rows[0].released]);
+      for (const row of claims.rows) rows.push(['recovery_claims', row.status, row.count]);
+      for (const row of incidents.rows) rows.push(['property_incidents', row.status, row.count]);
+      for (const row of fraud.rows) rows.push(['fraud_events', row.status, row.count]);
+      const csv = rows.map((row) => row.map((value) => `"${String(value).replaceAll('"', '""')}"`).join(',')).join('\r\n');
+      res.set({
+        'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Disposition': 'attachment; filename="wtf-towed-network-report.csv"',
+        'Cache-Control': 'private, no-store',
+      });
+      res.send(csv);
+    } catch (error) {
+      next(error);
+    }
+  });
+
   app.use((err, _req, res, _next) => {
     console.error('Request failed:', err);
     if (res.headersSent) return;

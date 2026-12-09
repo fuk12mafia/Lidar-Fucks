@@ -182,6 +182,10 @@ input::placeholder { color: #777; }
 .fraud-record strong { font-size: 11px; text-transform: capitalize; }
 .fraud-record span, .fraud-record small, .fraud-record p { color: #a6a39d; font-size: 10px; margin: 0; }
 .fraud-actions { display: flex; flex-wrap: wrap; justify-content: end; gap: 6px; }
+.report-grid { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 8px; margin-bottom: 10px; }
+.report-grid > div { display: flex; flex-direction: column; gap: 7px; padding: 12px; background: #222; }
+.report-grid span { color: #a7a49f; font-size: 8px; letter-spacing: .07em; }
+.report-grid strong { color: var(--white); font-family: 'Barlow Condensed',Impact,sans-serif; font-size: 24px; }
 .membership-current { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; padding: 13px; margin-bottom: 12px; background: #222; }
 .membership-current > span { color: #a7a49f; font-size: 9px; letter-spacing: .06em; }
 .membership-current strong { color: var(--orange); font-family: 'Barlow Condensed',Impact,sans-serif; font-size: 20px; text-transform: uppercase; }

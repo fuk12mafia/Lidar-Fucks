@@ -7,13 +7,25 @@ import { hashPassword, hashSessionToken } from '../src/domain.js';
 let server;
 let baseUrl;
 let queryCount;
+let searchRecordQueryCount;
 
 before(async () => {
   queryCount = 0;
+  searchRecordQueryCount = 0;
+  const rateLimitHits = new Map();
   const pool = {
-    async query(sql) {
+    async query(sql, values = []) {
       queryCount += 1;
+      if (sql.includes('INSERT INTO search_rate_limits')) {
+        const [key, windowMs] = values;
+        const totalHits = (rateLimitHits.get(key) ?? 0) + 1;
+        rateLimitHits.set(key, totalHits);
+        return {
+          rows: [{ total_hits: totalHits, expires_at: new Date(Date.now() + windowMs) }],
+        };
+      }
       if (sql.includes('FROM tow_events t')) {
+        searchRecordQueryCount += 1;
         return {
           rows: [{
             license_plate: 'SECRET-PLATE',
@@ -61,14 +73,31 @@ test('public search results omit plates, VINs, and exact storage addresses', asy
 });
 
 test('public searches require a sufficiently specific identifier', async () => {
-  const previousQueryCount = queryCount;
+  const previousSearchRecordQueryCount = searchRecordQueryCount;
   const response = await fetch(`${baseUrl}/api/search`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ make: 'Toyota' }),
   });
   assert.equal(response.status, 400);
-  assert.equal(queryCount, previousQueryCount);
+  assert.equal(searchRecordQueryCount, previousSearchRecordQueryCount);
+});
+
+test('public search quotas are shared and stop requests after twenty per window', async () => {
+  for (let request = 0; request < 18; request += 1) {
+    const response = await fetch(`${baseUrl}/api/search`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ licensePlate: 'ABC123', registrationState: 'SC' }),
+    });
+    assert.equal(response.status, 200);
+  }
+  const limited = await fetch(`${baseUrl}/api/search`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ licensePlate: 'ABC123', registrationState: 'SC' }),
+  });
+  assert.equal(limited.status, 429);
 });
 
 test('rejects cross-origin state-changing requests', async () => {

@@ -4,6 +4,7 @@ import multer from 'multer';
 import { rateLimit } from 'express-rate-limit';
 import { z } from 'zod';
 import { processStripeWebhook } from './billing.js';
+import { PostgresRateLimitStore } from './postgres-rate-limit-store.js';
 import {
   calculateStorageCharge,
   buildVehicleSearchQuery,
@@ -95,6 +96,7 @@ export function createApp({
   const publicSearchLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     limit: 20,
+    store: new PostgresRateLimitStore(pool, 'public-search'),
     standardHeaders: 'draft-8',
     legacyHeaders: false,
     message: { error: 'Search limit reached. Try again later.' },

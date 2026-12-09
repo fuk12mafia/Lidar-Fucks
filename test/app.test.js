@@ -946,3 +946,95 @@ test('password reset is privacy-preserving and rejects invalid reset tokens', as
     await new Promise((resolve) => resetServer.close(resolve));
   }
 });
+
+test('authenticated password change rejects the wrong password and revokes other sessions', async () => {
+  const sessionSecret = 'r'.repeat(32);
+  const userId = 'd4100000-0000-4000-8000-000000000001';
+  const passwordHash = await hashPassword('old-password-123');
+  let savedSessionHash;
+  let changedPasswordHash;
+  let deletedOtherSession = false;
+  let deleteAllSessions = false;
+  const pool = {
+    async query(sql, values = []) {
+      if (sql.includes('SELECT u.id, u.password_hash FROM users')) {
+        return { rows: [{ id: userId, password_hash: passwordHash }] };
+      }
+      if (sql.includes('INSERT INTO auth_sessions')) {
+        savedSessionHash = values[0];
+        return { rows: [] };
+      }
+      if (sql.includes('FROM auth_sessions s')) {
+        return savedSessionHash === values[0] ? {
+          rows: [{
+            id: userId,
+            company_id: null,
+            email: 'admin@example.com',
+            full_name: 'Administrator',
+            role: 'administrator',
+            active: true,
+            company_status: null,
+            company_name: null,
+          }],
+        } : { rows: [] };
+      }
+      throw new Error(`Unexpected SQL in password-change test: ${sql}`);
+    },
+    async connect() {
+      return {
+        async query(sql, values = []) {
+          if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rowCount: 0, rows: [] };
+          if (sql.includes('SELECT password_hash FROM users')) {
+            return { rowCount: 1, rows: [{ password_hash: changedPasswordHash ?? passwordHash }] };
+          }
+          if (sql.includes('UPDATE users SET password_hash')) {
+            changedPasswordHash = values[0];
+            return { rowCount: 1, rows: [] };
+          }
+          if (sql.includes('DELETE FROM auth_sessions WHERE user_id = $1 AND token_hash')) {
+            deletedOtherSession = true;
+            return { rowCount: 2, rows: [] };
+          }
+          if (sql.includes('DELETE FROM auth_sessions WHERE user_id = $1')) {
+            deleteAllSessions = true;
+            return { rowCount: 3, rows: [] };
+          }
+          if (sql.includes('INSERT INTO audit_log')) return { rowCount: 1, rows: [] };
+          throw new Error(`Unexpected transactional SQL in password-change test: ${sql}`);
+        },
+        release() {},
+      };
+    },
+  };
+  const passwordServer = createServer(createApp({ pool, sessionSecret }));
+  await new Promise((resolve) => passwordServer.listen(0, '127.0.0.1', resolve));
+  const passwordUrl = `http://127.0.0.1:${passwordServer.address().port}`;
+  try {
+    const login = await fetch(`${passwordUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'admin@example.com', password: 'old-password-123' }),
+    });
+    const cookie = login.headers.get('set-cookie').split(';')[0];
+
+    const wrong = await fetch(`${passwordUrl}/api/auth/password/change`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ currentPassword: 'wrong-password', newPassword: 'new-password-123' }),
+    });
+    assert.equal(wrong.status, 400);
+    assert.equal(changedPasswordHash, undefined);
+
+    const changed = await fetch(`${passwordUrl}/api/auth/password/change`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ currentPassword: 'old-password-123', newPassword: 'new-password-123' }),
+    });
+    assert.equal(changed.status, 200);
+    assert.equal(deletedOtherSession, true);
+    assert.equal(deleteAllSessions, false);
+    assert.match((await changed.json()).message, /Other active sessions were revoked/i);
+  } finally {
+    await new Promise((resolve) => passwordServer.close(resolve));
+  }
+});

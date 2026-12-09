@@ -393,6 +393,57 @@ export function createApp({
     });
   });
 
+  app.post('/api/auth/password/change', requireUser, async (req, res, next) => {
+    const parsed = validate(z.object({
+      currentPassword: z.string().min(1).max(128),
+      newPassword: passwordSchema,
+    }).refine((value) => value.currentPassword !== value.newPassword, {
+      message: 'New password must be different from the current password.',
+    }), req.body);
+    if (parsed.error) return sendValidationError(res, parsed.error);
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows } = await client.query(
+        `SELECT password_hash FROM users WHERE id = $1 AND active = true FOR UPDATE`,
+        [req.user.id],
+      );
+      if (!rows[0] || !await verifyPassword(parsed.data.currentPassword, rows[0].password_hash)) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ error: 'Current password is incorrect.' });
+      }
+      const passwordHash = await hashPassword(parsed.data.newPassword);
+      await client.query(
+        `UPDATE users SET password_hash = $1 WHERE id = $2`,
+        [passwordHash, req.user.id],
+      );
+      const token = req.headers.cookie?.match(/(?:^|;\s*)wtf_session=([^;]+)/)?.[1];
+      const activeTokenHash = token && /^[a-zA-Z0-9_-]{43}$/.test(token)
+        ? hashSessionToken(token, sessionSecret)
+        : null;
+      if (activeTokenHash) {
+        await client.query(
+          `DELETE FROM auth_sessions WHERE user_id = $1 AND token_hash <> $2`,
+          [req.user.id, activeTokenHash],
+        );
+      } else {
+        await client.query('DELETE FROM auth_sessions WHERE user_id = $1', [req.user.id]);
+      }
+      await client.query(
+        `INSERT INTO audit_log (actor_id, company_id, action, entity_type, entity_id)
+         VALUES ($1, $2, 'password.changed', 'user', $1::text)`,
+        [req.user.id, req.user.company_id],
+      );
+      await client.query('COMMIT');
+      res.json({ message: 'Password updated. Other active sessions were revoked.' });
+    } catch (error) {
+      await client.query('ROLLBACK');
+      next(error);
+    } finally {
+      client.release();
+    }
+  });
+
   app.get('/api/billing/status', requireUser, allowRoles(...roleForCompany), async (req, res, next) => {
     try {
       const { rows } = await pool.query(

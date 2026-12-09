@@ -280,6 +280,11 @@ function companyPortalHtml(company, facilities, inventoryPage, billing, members,
       <button class="button button-outline" data-action="logout" type="button">Sign out</button></div>
     ${isPending ? `<div class="notice notice-warn"><strong>Application ${escapeHtml(company?.status ?? 'not available')}</strong><p>${escapeHtml(company?.review_note || 'You can sign in to check status. Inventory, facilities, and public search listings are enabled after administrator approval.')}</p></div>` : ''}
     <div class="portal-stats"><div><span>COMPANY STATUS</span><strong>${escapeHtml(company?.status ?? '—')}</strong></div><div><span>STORAGE FACILITIES</span><strong>${company?.facility_count ?? 0}</strong></div><div><span>ACTIVE INVENTORY</span><strong>${company?.inventory_count ?? 0}</strong></div></div>
+    <section class="portal-section"><h3>Account security</h3><form class="compact-form" data-form="password-change">
+      <label>Current password<input name="currentPassword" type="password" autocomplete="current-password" required></label>
+      <label>New password (12+ characters)<input name="newPassword" type="password" minlength="12" maxlength="128" autocomplete="new-password" required></label>
+      <button class="button button-dark" type="submit">Change password</button>
+    </form></section>
     ${['company_owner', 'dispatcher'].includes(user.role) ? `<section class="portal-section"><div class="section-title-row"><h3>Recovery claims</h3><span class="privacy-note">${claims.length} claims</span></div>
       ${claims.length ? `<div class="claim-list">${claims.map((claim) => `<article class="claim-record">
         <div><strong>${escapeHtml(claim.reference_number)}</strong><span>${escapeHtml(claim.claimant_name)} · ${escapeHtml(claim.claimant_email)}${claim.claimant_phone ? ` · ${escapeHtml(claim.claimant_phone)}` : ''}</span>
@@ -413,6 +418,11 @@ function renderAdminPortal(companies, auditLog, deliveryQueue, fraudEvents, repo
   target.innerHTML = `
     <div class="portal-header"><div><p class="eyebrow">NETWORK CONTROL</p><h2>Administrator command center</h2></div>
       <button class="button button-outline" data-action="logout" type="button">Sign out</button></div>
+    <section class="portal-section"><h3>Account security</h3><form class="compact-form" data-form="password-change">
+      <label>Current password<input name="currentPassword" type="password" autocomplete="current-password" required></label>
+      <label>New password (12+ characters)<input name="newPassword" type="password" minlength="12" maxlength="128" autocomplete="new-password" required></label>
+      <button class="button button-dark" type="submit">Change password</button>
+    </form></section>
     <section class="portal-section"><div class="section-title-row"><h3>Network reporting</h3><button class="button button-dark button-small" data-download-report type="button">Download CSV</button></div>
       <div class="report-grid">
         <div><span>COMPANIES</span><strong>${companies.length}</strong></div>
@@ -697,6 +707,9 @@ document.addEventListener('submit', async (event) => {
       await api('/api/auth/login', { method: 'POST', body: JSON.stringify(values) });
       closeDialog($('#auth-dialog'));
       await openPortal();
+    } else if (formType === 'password-change') {
+      const result = await api('/api/auth/password/change', { method: 'POST', body: JSON.stringify(values) });
+      toast(result.message);
     } else if (formType === 'password-reset-request') {
       const result = await api('/api/auth/password-reset/request', { method: 'POST', body: JSON.stringify(values) });
       closeDialog($('#auth-dialog'));

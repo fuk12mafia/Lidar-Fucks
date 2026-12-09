@@ -200,10 +200,13 @@ function renderCoverageRows(data) {
     <div class="coverage-row"><span><strong>${escapeHtml(area.county_name)} County</strong><small>${escapeHtml(area.state_code)}</small></span><span>${escapeHtml(area.company_name)}</span></div>`).join('');
 }
 
-function companyPortalHtml(company, facilities, inventory, user) {
+function companyPortalHtml(company, facilities, inventory, billing, user) {
   const isPending = company?.status !== 'approved';
   const canDispatch = ['company_owner', 'dispatcher'].includes(user.role);
   const canSubmitTow = ['company_owner', 'dispatcher', 'driver'].includes(user.role);
+  const membership = billing.membership;
+  const tierNames = { free: 'Free', professional: 'Professional', enterprise: 'Enterprise' };
+  const paidPlan = ['professional', 'enterprise'].includes(membership.membership_tier);
   return `
     <div class="portal-header"><div><p class="eyebrow">${escapeHtml(user.role.replaceAll('_', ' ').toUpperCase())} PORTAL</p><h2>${escapeHtml(user.companyName ?? 'Company portal')}</h2></div>
       <button class="button button-outline" data-action="logout" type="button">Sign out</button></div>
@@ -214,6 +217,21 @@ function companyPortalHtml(company, facilities, inventory, user) {
       <label>Temporary password<input name="password" type="password" minlength="12" required></label>
       <label>Role<select name="role"><option value="dispatcher">Dispatcher</option><option value="driver">Driver</option><option value="property_manager">Property manager</option><option value="law_enforcement">Law enforcement</option></select></label>
       <button class="button button-orange" type="submit">Add member</button></form></section>` : ''}
+    <section class="portal-section"><div class="section-title-row"><h3>Membership</h3>${membership.canManage && user.role === 'company_owner' ? '<button class="button button-outline button-small" data-billing-portal type="button">Manage billing</button>' : ''}</div>
+      <div class="membership-current"><span>CURRENT PLAN</span><strong>${escapeHtml(tierNames[membership.membership_tier] ?? membership.membership_tier)}</strong><span>STATUS · ${escapeHtml(membership.membership_status)}</span>
+        ${membership.subscription_period_end ? `<span>RENEWS / ENDS · ${escapeHtml(new Date(membership.subscription_period_end).toLocaleDateString())}</span>` : ''}
+      </div>
+      <div class="membership-grid">
+        <article class="membership-card ${membership.membership_tier === 'free' ? 'current' : ''}"><span>CORE NETWORK ACCESS</span><h4>Free</h4><p>Company registration, approved coverage, and the core inventory workflow.</p><span>${membership.membership_tier === 'free' ? 'CURRENT PLAN' : 'No subscription required'}</span></article>
+        ${['professional', 'enterprise'].map((plan) => `<article class="membership-card ${membership.membership_tier === plan ? 'current' : ''}"><span>COMPANY MEMBERSHIP</span><h4>${escapeHtml(tierNames[plan])}</h4><p>Subscription pricing and billing terms are shown by Stripe before checkout.</p>
+          ${membership.membership_tier === plan ? '<span>CURRENT PLAN</span>' : billing.checkoutEnabled && membership.availablePlans.includes(plan) && user.role === 'company_owner'
+            ? `<button class="button button-dark button-small" data-billing-plan="${plan}" type="button">View pricing &amp; subscribe</button>`
+            : '<span>Unavailable until configured</span>'}
+        </article>`).join('')}
+      </div>
+      ${paidPlan && ['past_due', 'unpaid'].includes(membership.membership_status) ? '<div class="notice notice-warn">Your membership payment needs attention. Open the billing portal to update your payment method.</div>' : ''}
+      ${!membership.checkoutEnabled ? '<p class="form-hint">Stripe checkout is not configured in this environment. No subscription will be charged.</p>' : ''}
+    </section>
     ${!isPending ? `
     <section class="portal-section"><h3>Storage facilities</h3>
       ${facilities.length ? `<div class="facility-list">${facilities.map((facility) => `<div><strong>${escapeHtml(facility.name)}</strong><span>${escapeHtml(facility.city)}, ${escapeHtml(facility.state_code)} · ${escapeHtml(facility.postal_code)}</span></div>`).join('')}</div>` : '<p class="muted">Add a facility before submitting tow records.</p>'}
@@ -263,12 +281,13 @@ async function openPortal() {
       renderAdminPortal(companiesData.companies, auditData.auditLog, alertData.deliveryQueue, target);
       return;
     }
-    const [companyData, facilitiesData, inventoryData] = await Promise.all([
+    const [companyData, facilitiesData, inventoryData, billingData] = await Promise.all([
       api('/api/company/status'),
       api('/api/company/facilities'),
       api('/api/company/inventory'),
+      api('/api/billing/status'),
     ]);
-    target.innerHTML = companyPortalHtml(companyData.company, facilitiesData.facilities, inventoryData.inventory, user);
+    target.innerHTML = companyPortalHtml(companyData.company, facilitiesData.facilities, inventoryData.inventory, billingData, user);
   } catch (error) {
     closeDialog($('#portal-dialog'));
     toast(error.message, true);
@@ -282,7 +301,7 @@ function renderAdminPortal(companies, auditLog, deliveryQueue, target) {
       <button class="button button-outline" data-action="logout" type="button">Sign out</button></div>
     <section class="portal-section"><div class="section-title-row"><h3>Company applications</h3><span class="privacy-note">${companies.length} records</span></div>
       ${companies.length ? `<div class="admin-list">${companies.map((company) => `<article class="admin-company">
-        <div><strong>${escapeHtml(company.legal_name)}</strong><span>${escapeHtml(company.owner_name)} · ${escapeHtml(company.contact_email)} · ${escapeHtml(company.phone)}</span><small>${company.service_areas.map((area) => `${escapeHtml(area.county)}, ${escapeHtml(area.state)}`).join(' · ') || 'No service areas'}</small><span class="status-chip">${escapeHtml(company.status)}</span>${company.review_note ? `<p>${escapeHtml(company.review_note)}</p>` : ''}</div>
+        <div><strong>${escapeHtml(company.legal_name)}</strong><span>${escapeHtml(company.owner_name)} · ${escapeHtml(company.contact_email)} · ${escapeHtml(company.phone)}</span><small>${company.service_areas.map((area) => `${escapeHtml(area.county)}, ${escapeHtml(area.state)}`).join(' · ') || 'No service areas'}</small><span class="status-chip">${escapeHtml(company.status)}</span><small>Membership: ${escapeHtml(company.membership_tier)} · ${escapeHtml(company.membership_status)}</small>${company.review_note ? `<p>${escapeHtml(company.review_note)}</p>` : ''}</div>
         <div class="admin-actions">${company.status !== 'approved' ? `<button class="button button-orange button-small" data-review="${escapeHtml(company.id)}" data-status="approved">Approve</button>` : ''}${company.status !== 'rejected' ? `<button class="button button-outline button-small" data-review="${escapeHtml(company.id)}" data-status="rejected">Reject</button>` : ''}</div>
       </article>`).join('')}</div>` : '<p class="muted">No company applications have been submitted.</p>'}
     </section>
@@ -332,6 +351,28 @@ document.addEventListener('click', async (event) => {
   const loginButton = event.target.closest('#open-login, #open-login-company, #open-login-partner, #open-login-admin');
   if (loginButton) {
     showAuth('login');
+    return;
+  }
+  const billingPlanButton = event.target.closest('[data-billing-plan]');
+  if (billingPlanButton) {
+    try {
+      const { url } = await api('/api/billing/checkout', {
+        method: 'POST',
+        body: JSON.stringify({ plan: billingPlanButton.dataset.billingPlan }),
+      });
+      window.location.assign(url);
+    } catch (error) {
+      toast(error.message, true);
+    }
+    return;
+  }
+  if (event.target.closest('[data-billing-portal]')) {
+    try {
+      const { url } = await api('/api/billing/portal', { method: 'POST', body: JSON.stringify({}) });
+      window.location.assign(url);
+    } catch (error) {
+      toast(error.message, true);
+    }
     return;
   }
   if (event.target.closest('[data-action="logout"]')) {
@@ -450,3 +491,13 @@ if ('serviceWorker' in navigator) {
 }
 
 loadCoverage();
+const billingReturn = new URLSearchParams(location.search).get('billing');
+if (billingReturn) {
+  const billingMessages = {
+    success: 'Checkout completed. Your membership status will refresh after Stripe confirms the subscription.',
+    cancelled: 'Checkout was cancelled. No subscription was started.',
+    returned: 'You returned from the billing portal. Your billing details are up to date.',
+  };
+  if (billingMessages[billingReturn]) toast(billingMessages[billingReturn]);
+  history.replaceState(null, '', `${location.pathname}${location.hash}`);
+}

@@ -153,6 +153,16 @@ input::placeholder { color: #777; }
 .portal-stats strong { text-transform: capitalize; font-family: 'Barlow Condensed',Impact,sans-serif; font-size: 20px; }
 .portal-section { padding: 19px 0; border-top: 1px solid #343434; }
 .portal-section h3 { font-family: 'Barlow Condensed',Impact,sans-serif; font-size: 23px; text-transform: uppercase; margin-bottom: 14px; }
+.membership-current { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; padding: 13px; margin-bottom: 12px; background: #222; }
+.membership-current > span { color: #a7a49f; font-size: 9px; letter-spacing: .06em; }
+.membership-current strong { color: var(--orange); font-family: 'Barlow Condensed',Impact,sans-serif; font-size: 20px; text-transform: uppercase; }
+.membership-grid { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 10px; }
+.membership-card { min-height: 137px; display: flex; flex-direction: column; align-items: start; gap: 8px; padding: 13px; border: 1px solid #373737; background: #1c1c1c; }
+.membership-card.current { border-color: var(--orange); }
+.membership-card > span { color: #a5a29b; font-size: 8px; letter-spacing: .07em; }
+.membership-card h4 { margin: 0; font-family: 'Barlow Condensed',Impact,sans-serif; font-size: 22px; text-transform: uppercase; }
+.membership-card p { margin: 0 0 2px; color: #a6a39d; font-size: 9px; line-height: 1.5; }
+.membership-card .button { margin-top: auto; }
 .notice { padding: 15px 16px; border: 1px solid #47433d; background: #23211e; color: #e5e2dc; font-size: 12px; line-height: 1.5; }
 .notice p { margin: 6px 0 0; color: #aaa69f; font-size: 11px; }
 .notice-warn { border-left: 3px solid var(--orange); }
@@ -241,6 +251,7 @@ input::placeholder { color: #777; }
   .portal-stats { gap: 6px; }
   .portal-stats > div { padding: 10px 8px; }
   .portal-stats span { font-size: 8px; }
+  .membership-grid { grid-template-columns: 1fr; }
   .compact-form, .tow-form { grid-template-columns: repeat(2,minmax(0,1fr)); }
   .inventory-item, .admin-company { align-items: start; flex-direction: column; }
   .inventory-controls { align-items: start; }

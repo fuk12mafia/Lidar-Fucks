@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import pg from 'pg';
 import nodemailer from 'nodemailer';
+import Stripe from 'stripe';
 import { createApp } from './app.js';
 
 const { Pool } = pg;
@@ -29,7 +30,41 @@ if (process.env.SMTP_HOST && process.env.SMTP_FROM) {
   smtp = { send: ({ to, subject, text }) => transporter.sendMail({ from: process.env.SMTP_FROM, to, subject, text }) };
 }
 
-const app = createApp({ pool, sessionSecret, smtp, isProduction: process.env.NODE_ENV === 'production' });
+const stripePriceIds = {
+  professional: process.env.STRIPE_PROFESSIONAL_PRICE_ID ?? null,
+  enterprise: process.env.STRIPE_ENTERPRISE_PRICE_ID ?? null,
+};
+const stripeWebhookSecret = process.env.STRIPE_WEBHOOK_SECRET ?? null;
+const publicUrl = process.env.APP_BASE_URL;
+let appBaseUrl = null;
+if (publicUrl) {
+  try {
+    const parsedUrl = new URL(publicUrl);
+    if (['http:', 'https:'].includes(parsedUrl.protocol)
+      && (process.env.NODE_ENV !== 'production' || parsedUrl.protocol === 'https:')) {
+      appBaseUrl = parsedUrl.origin;
+    }
+  } catch {
+    console.warn('APP_BASE_URL is invalid; company subscription checkout is disabled.');
+  }
+}
+const stripe = process.env.STRIPE_SECRET_KEY && stripeWebhookSecret && appBaseUrl
+  ? new Stripe(process.env.STRIPE_SECRET_KEY, { timeout: 10000, maxNetworkRetries: 2 })
+  : null;
+if (process.env.STRIPE_SECRET_KEY && !stripe) {
+  console.warn('Stripe billing is disabled: set the webhook secret and a valid APP_BASE_URL before enabling checkout.');
+}
+
+const app = createApp({
+  pool,
+  sessionSecret,
+  smtp,
+  stripe,
+  stripeWebhookSecret,
+  stripePriceIds,
+  appBaseUrl,
+  isProduction: process.env.NODE_ENV === 'production',
+});
 const server = app.listen(port, () => console.log(`WTF Towed listening on port ${port}`));
 
 let processingAlerts = false;

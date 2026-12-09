@@ -3,6 +3,7 @@ import helmet from 'helmet';
 import multer from 'multer';
 import { rateLimit } from 'express-rate-limit';
 import { z } from 'zod';
+import { processStripeWebhook } from './billing.js';
 import {
   calculateStorageCharge,
   buildVehicleSearchQuery,
@@ -41,12 +42,20 @@ function createLoginRateLimiter() {
   });
 }
 
-export function createApp({ pool, sessionSecret, smtp = null, isProduction = false }) {
+export function createApp({
+  pool,
+  sessionSecret,
+  smtp = null,
+  stripe = null,
+  stripeWebhookSecret = null,
+  stripePriceIds = {},
+  appBaseUrl = null,
+  isProduction = false,
+}) {
   if (!sessionSecret || sessionSecret.length < 32) throw new Error('SESSION_SECRET must contain at least 32 characters.');
   const app = express();
   app.disable('x-powered-by');
   app.use(helmet({ contentSecurityPolicy: { directives: { scriptSrc: ["'self'"], styleSrc: ["'self'"], imgSrc: ["'self'", 'data:'] } } }));
-  app.use(express.json({ limit: '32kb' }));
   app.use((req, res, next) => {
     if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) && req.get('origin')) {
       try {
@@ -59,6 +68,26 @@ export function createApp({ pool, sessionSecret, smtp = null, isProduction = fal
     }
     next();
   });
+  app.post('/api/billing/webhook', express.raw({ type: 'application/json', limit: '64kb' }), async (req, res) => {
+    if (!stripe || !stripeWebhookSecret) return res.status(503).json({ error: 'Billing webhook is not configured.' });
+    const signature = req.get('stripe-signature');
+    let event;
+    try {
+      if (!signature) return res.status(400).json({ error: 'Stripe signature is required.' });
+      event = stripe.webhooks.constructEvent(req.body, signature, stripeWebhookSecret);
+    } catch (error) {
+      console.warn('Rejected Stripe webhook signature:', error.message);
+      return res.status(400).json({ error: 'Invalid Stripe webhook signature.' });
+    }
+    try {
+      const result = await processStripeWebhook({ pool, event, stripePriceIds });
+      res.json({ received: true, duplicate: result.duplicate });
+    } catch (error) {
+      console.error('Unable to process Stripe webhook:', error);
+      res.status(500).json({ error: 'Stripe event processing failed. The event may be retried.' });
+    }
+  });
+  app.use(express.json({ limit: '32kb' }));
   app.use(express.static('public', { index: 'index.html', maxAge: isProduction ? '1h' : 0 }));
 
   const publicSearchLimiter = rateLimit({
@@ -94,6 +123,16 @@ export function createApp({ pool, sessionSecret, smtp = null, isProduction = fal
     legacyHeaders: false,
     message: { error: 'Alert limit reached. Try again later.' },
   });
+  const billingLimiter = rateLimit({
+    windowMs: 60 * 60 * 1000,
+    limit: 5,
+    standardHeaders: 'draft-8',
+    legacyHeaders: false,
+    message: { error: 'Billing request limit reached. Try again later.' },
+  });
+
+  const billingConfigured = Boolean(stripe && stripeWebhookSecret && appBaseUrl);
+  const checkoutPlans = ['professional', 'enterprise'].filter((plan) => Boolean(stripePriceIds[plan]));
 
   async function requireUser(req, res, next) {
     const token = req.cookies?.wtf_session ?? req.headers.cookie?.match(/(?:^|;\s*)wtf_session=([^;]+)/)?.[1];
@@ -254,6 +293,104 @@ export function createApp({ pool, sessionSecret, smtp = null, isProduction = fal
     });
   });
 
+  app.get('/api/billing/status', requireUser, allowRoles(...roleForCompany), async (req, res, next) => {
+    try {
+      const { rows } = await pool.query(
+        `SELECT membership_tier, membership_status, subscription_period_end,
+                (stripe_customer_id IS NOT NULL) AS has_billing_customer
+         FROM companies WHERE id = $1`,
+        [req.user.company_id],
+      );
+      if (!rows[0]) return res.status(404).json({ error: 'Company not found.' });
+      res.json({
+        membership: {
+          ...rows[0],
+          checkoutEnabled: billingConfigured,
+          availablePlans: billingConfigured ? checkoutPlans : [],
+          canManage: Boolean(billingConfigured && rows[0].has_billing_customer),
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post('/api/billing/checkout', billingLimiter, requireUser, allowRoles('company_owner'), requireApprovedCompany, async (req, res, next) => {
+    const parsed = validate(z.object({ plan: z.enum(['professional', 'enterprise']) }), req.body);
+    if (parsed.error) return sendValidationError(res, parsed.error);
+    if (!billingConfigured) return res.status(503).json({ error: 'Company subscriptions are not configured in this environment.' });
+    const priceId = stripePriceIds[parsed.data.plan];
+    if (!priceId) return res.status(503).json({ error: 'This membership plan is not configured yet.' });
+    try {
+      const { rows } = await pool.query(
+        `SELECT id, legal_name, contact_email, stripe_customer_id, stripe_subscription_id,
+                membership_status
+         FROM companies WHERE id = $1 AND status = 'approved'`,
+        [req.user.company_id],
+      );
+      const company = rows[0];
+      if (!company) return res.status(404).json({ error: 'Approved company account not found.' });
+      if (company.stripe_subscription_id
+        && ['active', 'trialing', 'past_due', 'incomplete'].includes(company.membership_status)) {
+        return res.status(409).json({ error: 'A subscription already exists. Use the billing portal to manage or change it.' });
+      }
+
+      let customerId = company.stripe_customer_id;
+      if (!customerId) {
+        const customer = await stripe.customers.create(
+          {
+            name: company.legal_name,
+            email: company.contact_email,
+            metadata: { company_id: company.id },
+          },
+          { idempotencyKey: `wtf-towed-company-${company.id}` },
+        );
+        customerId = customer.id;
+        const persistedCustomer = await pool.query(
+          `UPDATE companies SET stripe_customer_id = COALESCE(stripe_customer_id, $2)
+           WHERE id = $1 RETURNING stripe_customer_id`,
+          [company.id, customerId],
+        );
+        customerId = persistedCustomer.rows[0].stripe_customer_id;
+      }
+
+      const metadata = { company_id: company.id, plan_key: parsed.data.plan };
+      const checkout = await stripe.checkout.sessions.create({
+        mode: 'subscription',
+        customer: customerId,
+        client_reference_id: company.id,
+        line_items: [{ price: priceId, quantity: 1 }],
+        metadata,
+        subscription_data: { metadata },
+        success_url: new URL('/?billing=success', appBaseUrl).toString(),
+        cancel_url: new URL('/?billing=cancelled', appBaseUrl).toString(),
+      });
+      if (!checkout.url) return res.status(502).json({ error: 'Stripe did not return a checkout link.' });
+      await audit(req.user, 'billing.checkout_started', 'company', company.id, { plan: parsed.data.plan });
+      res.json({ url: checkout.url });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post('/api/billing/portal', billingLimiter, requireUser, allowRoles('company_owner'), requireApprovedCompany, async (req, res, next) => {
+    if (!billingConfigured) return res.status(503).json({ error: 'Company billing is not configured in this environment.' });
+    try {
+      const { rows } = await pool.query(
+        `SELECT stripe_customer_id FROM companies WHERE id = $1 AND status = 'approved'`,
+        [req.user.company_id],
+      );
+      if (!rows[0]?.stripe_customer_id) return res.status(409).json({ error: 'Start a Stripe subscription before opening the billing portal.' });
+      const portal = await stripe.billingPortal.sessions.create({
+        customer: rows[0].stripe_customer_id,
+        return_url: new URL('/?billing=returned', appBaseUrl).toString(),
+      });
+      res.json({ url: portal.url });
+    } catch (error) {
+      next(error);
+    }
+  });
+
   app.post('/api/search', publicSearchLimiter, async (req, res, next) => {
     const schema = z.object({
       licensePlate: z.string().trim().min(1).max(20).optional(),
@@ -342,6 +479,7 @@ export function createApp({ pool, sessionSecret, smtp = null, isProduction = fal
     try {
       const { rows } = await pool.query(
         `SELECT c.status, c.review_note, c.created_at, c.legal_name,
+                c.membership_tier, c.membership_status, c.subscription_period_end,
                 COUNT(DISTINCT f.id)::int AS facility_count,
                 COUNT(DISTINCT t.id)::int AS inventory_count
          FROM companies c
@@ -615,6 +753,7 @@ export function createApp({ pool, sessionSecret, smtp = null, isProduction = fal
     try {
       const { rows } = await pool.query(
         `SELECT c.id, c.legal_name, c.phone, c.contact_email, c.status, c.review_note, c.created_at,
+                c.membership_tier, c.membership_status, c.subscription_period_end,
                 u.full_name AS owner_name,
                 COALESCE(json_agg(json_build_object('state', a.state_code, 'county', a.county_name))
                   FILTER (WHERE a.id IS NOT NULL), '[]'::json) AS service_areas

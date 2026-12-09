@@ -137,6 +137,7 @@ test('login creates an opaque session and inventory reads stay company-scoped', 
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ email: 'OWNER@example.com', password: 'correct horse battery staple' }),
     });
+
     assert.equal(login.status, 200);
     const cookie = login.headers.get('set-cookie').split(';')[0];
     const sessionToken = cookie.split('=')[1];
@@ -151,5 +152,122 @@ test('login creates an opaque session and inventory reads stay company-scoped', 
     assert.equal(administratorEndpoint.status, 403);
   } finally {
     await new Promise((resolve) => authServer.close(resolve));
+  }
+});
+
+test('company subscription checkout uses the configured plan price, not caller input', async () => {
+  const sessionSecret = 'b'.repeat(32);
+  const companyId = 'c1100000-0000-4000-8000-000000000001';
+  const userId = 'd1100000-0000-4000-8000-000000000001';
+  const passwordHash = await hashPassword('correct horse battery staple');
+  const expectedPriceId = 'price_configured_professional';
+  let savedSessionHash;
+  let checkoutArguments;
+  let userRole = 'company_owner';
+  const pool = {
+    async query(sql, values = []) {
+      if (sql.includes('SELECT u.id, u.password_hash FROM users')) {
+        return { rows: [{ id: userId, password_hash: passwordHash }] };
+      }
+      if (sql.includes('INSERT INTO auth_sessions')) {
+        savedSessionHash = values[0];
+        return { rows: [] };
+      }
+      if (sql.includes('FROM auth_sessions s')) {
+        return {
+          rows: [{
+            id: userId,
+            company_id: companyId,
+            email: 'owner@example.com',
+            full_name: 'Owner',
+            role: userRole,
+            active: true,
+            company_status: 'approved',
+            company_name: 'Operator',
+          }],
+        };
+      }
+      if (sql.includes('SELECT id, legal_name, contact_email, stripe_customer_id')) {
+        return {
+          rows: [{
+            id: companyId,
+            legal_name: 'Operator LLC',
+            contact_email: 'owner@example.com',
+            stripe_customer_id: null,
+            stripe_subscription_id: null,
+            membership_status: 'free',
+          }],
+        };
+      }
+      if (sql.includes('UPDATE companies SET stripe_customer_id')) {
+        return { rows: [{ stripe_customer_id: 'cus_configured' }] };
+      }
+      if (sql.includes('INSERT INTO audit_log')) return { rows: [] };
+      throw new Error(`Unexpected SQL in billing checkout test: ${sql}`);
+    },
+  };
+  const stripe = {
+    customers: {
+      async create(customer, options) {
+        assert.equal(customer.metadata.company_id, companyId);
+        assert.equal(options.idempotencyKey, `wtf-towed-company-${companyId}`);
+        return { id: 'cus_configured' };
+      },
+    },
+    checkout: {
+      sessions: {
+        async create(options) {
+          checkoutArguments = options;
+          return { url: 'https://checkout.stripe.com/session-test' };
+        },
+      },
+    },
+  };
+  const billingServer = createServer(createApp({
+    pool,
+    sessionSecret,
+    stripe,
+    stripeWebhookSecret: 'whsec_test',
+    stripePriceIds: { professional: expectedPriceId, enterprise: null },
+    appBaseUrl: 'https://wtftowed.example',
+  }));
+  await new Promise((resolve) => billingServer.listen(0, '127.0.0.1', resolve));
+  const billingUrl = `http://127.0.0.1:${billingServer.address().port}`;
+  try {
+    const login = await fetch(`${billingUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'owner@example.com', password: 'correct horse battery staple' }),
+    });
+    const cookie = login.headers.get('set-cookie').split(';')[0];
+
+    const checkout = await fetch(`${billingUrl}/api/billing/checkout`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ plan: 'professional', priceId: 'price_attacker_controlled' }),
+    });
+    assert.equal(checkout.status, 200);
+    assert.equal((await checkout.json()).url, 'https://checkout.stripe.com/session-test');
+    assert.deepEqual(checkoutArguments.line_items, [{ price: expectedPriceId, quantity: 1 }]);
+    assert.deepEqual(checkoutArguments.metadata, { company_id: companyId, plan_key: 'professional' });
+
+    const missingPlan = await fetch(`${billingUrl}/api/billing/checkout`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ plan: 'enterprise' }),
+    });
+    assert.equal(missingPlan.status, 503);
+
+    userRole = 'driver';
+    const driverCheckout = await fetch(`${billingUrl}/api/billing/checkout`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ plan: 'professional' }),
+    });
+    assert.equal(driverCheckout.status, 403);
+    assert.deepEqual(checkoutArguments.line_items, [{ price: expectedPriceId, quantity: 1 }]);
+    assert.notEqual(savedSessionHash, cookie.split('=')[1]);
+  } finally {
+    await new Promise((resolve) => billingServer.close(resolve));
   }
 });

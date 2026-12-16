@@ -167,6 +167,10 @@ export function createApp({
         [hashSessionToken(token, sessionSecret)],
       );
       if (!rows[0]) return res.status(401).json({ error: 'Session expired. Sign in again.' });
+      if (rows[0].company_status === 'suspended') {
+        await pool.query('DELETE FROM auth_sessions WHERE token_hash = $1', [hashSessionToken(token, sessionSecret)]);
+        return res.status(403).json({ error: 'Your company account is suspended.' });
+      }
       if (['property_manager', 'law_enforcement'].includes(rows[0].role)
         && !rows[0].partner_access_approved) {
         return res.status(403).json({ error: 'Partner access is awaiting administrator review.' });
@@ -263,14 +267,20 @@ export function createApp({
     if (parsed.error) return sendValidationError(res, parsed.error);
     try {
       const { rows } = await pool.query(
-        `SELECT u.id, u.password_hash, u.role, u.partner_access_approved
-         FROM users u WHERE u.email = $1 AND u.active = true`,
+        `SELECT u.id, u.password_hash, u.role, u.partner_access_approved,
+                c.status AS company_status
+         FROM users u
+         LEFT JOIN companies c ON c.id = u.company_id
+         WHERE u.email = $1 AND u.active = true`,
         [parsed.data.email],
       );
       const found = rows[0];
       const passwordHash = found?.password_hash ?? 'scrypt$00000000000000000000000000000000$' + '00'.repeat(64);
       const passwordMatches = await verifyPassword(parsed.data.password, passwordHash);
       if (!found || !passwordMatches) return res.status(401).json({ error: 'Email or password is incorrect.' });
+      if (found.company_status === 'suspended') {
+        return res.status(403).json({ error: 'Your company account is suspended.' });
+      }
       if (['property_manager', 'law_enforcement'].includes(found.role)
         && !found.partner_access_approved) {
         return res.status(403).json({ error: 'Partner access is awaiting administrator review.' });

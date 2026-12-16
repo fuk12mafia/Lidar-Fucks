@@ -208,6 +208,16 @@ input::placeholder { color: #777; }
 .form-disclosure summary { color: var(--orange); cursor: pointer; font-size: 11px; font-weight: 700; }
 .photo-disclosure { padding: 12px 0; border-top: 1px solid #303030; }
 .photo-disclosure summary { color: #c9c6c0; cursor: pointer; font-size: 10px; }
+.activity-disclosure { padding: 12px 0; border-top: 1px solid #303030; }
+.activity-disclosure summary { color: #c9c6c0; cursor: pointer; font-size: 10px; }
+.activity-list { display: flex; flex-direction: column; padding: 10px 0 2px 3px; }
+.activity-event { display: flex; gap: 11px; position: relative; padding: 0 0 15px; }
+.activity-event:not(:last-child):before { position: absolute; top: 9px; bottom: -1px; left: 3px; border-left: 1px solid #49433f; content: ''; }
+.activity-mark { width: 7px; height: 7px; flex: 0 0 7px; margin-top: 3px; border-radius: 50%; background: var(--orange); }
+.activity-event > div { display: flex; flex-direction: column; gap: 4px; }
+.activity-event strong { color: #e7e4df; font-size: 10px; }
+.activity-event span:not(.activity-mark) { color: #b7b4af; font-size: 10px; }
+.activity-event small { color: #85827c; font-size: 9px; }
 .photo-form { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; margin: 12px 0; }
 .photo-form label { width: min(390px,100%); }
 .photo-form input { padding: 9px; }

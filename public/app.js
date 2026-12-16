@@ -136,6 +136,27 @@ function formatStatus(status) {
   })[status] ?? status;
 }
 
+function formatTimelineStatus(status) {
+  return ({
+    awaiting_payment: 'Awaiting release balance confirmation',
+    ready_for_pickup: 'Ready for pickup',
+    released: 'Released',
+  })[status] ?? status;
+}
+
+function renderActivity(events, isPublic = false) {
+  return events.length
+    ? `<div class="activity-list">${events.map((item) => {
+      const description = item.event_type === 'status_changed'
+        ? `${formatTimelineStatus(item.from_status)} → ${formatTimelineStatus(item.to_status)}`
+        : item.to_status
+          ? `Initial status: ${formatTimelineStatus(item.to_status)}`
+          : 'Initial vehicle record added';
+      return `<article class="activity-event"><span class="activity-mark" aria-hidden="true"></span><div><strong>${item.event_type === 'status_changed' ? 'Status updated' : 'Tow record created'}</strong><span>${escapeHtml(description)}</span><small>${escapeHtml(new Date(item.created_at).toLocaleString())}${!isPublic && item.actor_name ? ` · ${escapeHtml(item.actor_name)}` : ''}</small></div></article>`;
+    }).join('')}</div>`
+    : '<p class="muted">No activity is available for this record.</p>';
+}
+
 function renderInventoryItem(item, user) {
   const canDispatch = ['company_owner', 'dispatcher'].includes(user.role);
   const canSubmitTow = ['company_owner', 'dispatcher', 'driver'].includes(user.role);
@@ -152,6 +173,9 @@ function renderInventoryItem(item, user) {
         <button class="button button-dark button-small" type="submit">Upload photos</button>
       </form>` : ''}
       ${item.photos.length ? `<div class="photo-grid">${item.photos.map((photo) => `<a href="/api/tows/${escapeHtml(item.id)}/photos/${escapeHtml(photo.id)}" target="_blank" rel="noopener"><img src="/api/tows/${escapeHtml(item.id)}/photos/${escapeHtml(photo.id)}" alt="Tow vehicle record photo" loading="lazy"></a>`).join('')}</div>` : ''}
+    </details>
+    <details class="activity-disclosure" data-activity-url="/api/company/inventory/${escapeHtml(item.id)}/activity">
+      <summary>Tow activity timeline</summary><div class="activity-content"><p class="muted">Open to load status history.</p></div>
     </details>
   </article>`;
 }
@@ -181,10 +205,32 @@ function showSearchResults(data) {
         <div class="result-details"><span><small>REPORTED</small>${escapeHtml(new Date(record.towDate).toLocaleDateString())}</span><span><small>PICKUP AREA</small>${escapeHtml(record.pickupArea)}</span></div>
         <div class="result-company"><div><small>CONTACT THE TOWING COMPANY</small><strong>${escapeHtml(record.company.name)}</strong></div><a class="button button-small button-orange" href="tel:${escapeHtml(record.company.phone)}">${escapeHtml(record.company.phone)}</a></div>
         <p class="recovery-note">Call the company to verify ownership, confirm release requirements, and arrange pickup. Payment is handled directly with the towing company.</p>
+        <details class="activity-disclosure" data-activity-url="/api/recovery/${encodeURIComponent(record.trackingNumber)}/activity" data-public-activity>
+          <summary>View tow status history</summary><div class="activity-content"><p class="muted">Open to load public status updates.</p></div>
+        </details>
         <button class="button button-dark button-small recovery-claim-button" type="button" data-recovery-tracking="${escapeHtml(record.trackingNumber)}">Start recovery claim</button>
       </article>`).join('')}</div>
       <p class="search-disclaimer">No plate, VIN, facility address, or exact vehicle location is shown in public results.</p>`;
 }
+
+document.addEventListener('toggle', async (event) => {
+  const disclosure = event.target;
+  if (!(disclosure instanceof HTMLDetailsElement) || !disclosure.open
+    || !disclosure.matches('[data-activity-url]') || disclosure.dataset.loaded === 'true'
+    || disclosure.dataset.loading === 'true') return;
+  disclosure.dataset.loading = 'true';
+  const content = $('.activity-content', disclosure);
+  content.innerHTML = '<p class="muted">Loading activity…</p>';
+  try {
+    const data = await api(disclosure.dataset.activityUrl);
+    content.innerHTML = renderActivity(data.events, disclosure.hasAttribute('data-public-activity'));
+    disclosure.dataset.loaded = 'true';
+  } catch (error) {
+    content.innerHTML = `<p class="notice notice-error">${escapeHtml(error.message)}</p>`;
+  } finally {
+    delete disclosure.dataset.loading;
+  }
+}, true);
 
 async function loadCoverage() {
   const target = $('#coverage-list');

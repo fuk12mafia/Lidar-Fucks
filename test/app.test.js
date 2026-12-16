@@ -154,6 +154,47 @@ test('suspended companies cannot create a new sign-in session', async () => {
   }
 });
 
+test('public activity lookup exposes only status milestones for an active approved record', async () => {
+  let activityQuery;
+  const pool = {
+    async query(sql, values = []) {
+      if (sql.includes('INSERT INTO search_rate_limits')) {
+        return { rows: [{ total_hits: 1, expires_at: new Date(Date.now() + values[1]) }] };
+      }
+      if (sql.includes('FROM tow_events t') && sql.includes('JOIN tow_activity_events a')) {
+        activityQuery = sql;
+        assert.deepEqual(values, ['WTF-0123456789AB']);
+        return {
+          rows: [{
+            event_type: 'status_changed',
+            from_status: 'awaiting_payment',
+            to_status: 'ready_for_pickup',
+            created_at: '2026-12-15T12:00:00.000Z',
+          }],
+        };
+      }
+      throw new Error(`Unexpected SQL in public activity test: ${sql}`);
+    },
+  };
+  const publicServer = createServer(createApp({ pool, sessionSecret: 'c'.repeat(32) }));
+  await new Promise((resolve) => publicServer.listen(0, '127.0.0.1', resolve));
+  try {
+    const response = await fetch(`http://127.0.0.1:${publicServer.address().port}/api/recovery/WTF-0123456789AB/activity`);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    const body = await response.json();
+    assert.equal(body.events.length, 1);
+    assert.equal(body.events[0].to_status, 'ready_for_pickup');
+    assert.equal('actor_name' in body.events[0], false);
+    assert.match(activityQuery, /c\.status = 'approved'/);
+    assert.match(activityQuery, /t\.release_status <> 'released'/);
+    const invalid = await fetch(`http://127.0.0.1:${publicServer.address().port}/api/recovery/NOT-A-TRACKING-NUMBER/activity`);
+    assert.equal(invalid.status, 404);
+  } finally {
+    await new Promise((resolve) => publicServer.close(resolve));
+  }
+});
+
 test('administrator suspension requires a reason and writes it to the audit log', async () => {
   const sessionSecret = 'a'.repeat(32);
   const adminId = 'd6100000-0000-4000-8000-000000000001';
@@ -1085,6 +1126,125 @@ test('administrator partner-access reviews are audited and revoke active session
   }
 });
 
+test('company tow status changes atomically record previous and new statuses', async () => {
+  const sessionSecret = 'd'.repeat(32);
+  const companyId = 'c7100000-0000-4000-8000-000000000001';
+  const ownerId = 'd8100000-0000-4000-8000-000000000001';
+  const towId = 'e4100000-0000-4000-8000-000000000001';
+  const passwordHash = await hashPassword('correct horse battery staple');
+  const activityInsertions = [];
+  let currentStatus = 'awaiting_payment';
+  let auditInsertions = 0;
+  const pool = {
+    async query(sql) {
+      if (sql.includes('SELECT u.id, u.password_hash')) {
+        return {
+          rows: [{
+            id: ownerId,
+            password_hash: passwordHash,
+            role: 'company_owner',
+            partner_access_approved: true,
+            company_status: 'approved',
+          }],
+        };
+      }
+      if (sql.includes('INSERT INTO auth_sessions')) return { rows: [] };
+      if (sql.includes('FROM auth_sessions s')) {
+        return {
+          rows: [{
+            id: ownerId,
+            company_id: companyId,
+            email: 'owner@example.com',
+            full_name: 'Tow Owner',
+            role: 'company_owner',
+            active: true,
+            partner_access_approved: true,
+            company_status: 'approved',
+            company_name: 'Operator',
+          }],
+        };
+      }
+      if (sql.includes('FROM tow_activity_events a')) {
+        return {
+          rows: [{
+            event_type: 'status_changed',
+            from_status: 'awaiting_payment',
+            to_status: 'ready_for_pickup',
+            actor_name: 'Tow Owner',
+            created_at: '2026-12-15T12:00:00.000Z',
+          }],
+        };
+      }
+      throw new Error(`Unexpected SQL in tow timeline test: ${sql}`);
+    },
+    async connect() {
+      return {
+        async query(sql, values = []) {
+          if (['BEGIN', 'COMMIT', 'ROLLBACK'].includes(sql)) return { rows: [] };
+          if (sql.includes('SELECT id, tracking_number, release_status')) {
+            assert.deepEqual(values, [towId, companyId]);
+            return { rows: [{ id: towId, tracking_number: 'WTF-0123456789AB', release_status: currentStatus }] };
+          }
+          if (sql.includes('UPDATE tow_events SET release_status')) {
+            currentStatus = values[0];
+            return {
+              rows: [{ id: towId, tracking_number: 'WTF-0123456789AB', release_status: currentStatus }],
+            };
+          }
+          if (sql.includes('INSERT INTO tow_activity_events')) {
+            activityInsertions.push(values);
+            return { rows: [] };
+          }
+          if (sql.includes('INSERT INTO audit_log')) {
+            auditInsertions += 1;
+            return { rows: [] };
+          }
+          throw new Error(`Unexpected transactional SQL in tow timeline test: ${sql}`);
+        },
+        release() {},
+      };
+    },
+  };
+  const ownerServer = createServer(createApp({ pool, sessionSecret }));
+  await new Promise((resolve) => ownerServer.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${ownerServer.address().port}`;
+  try {
+    const login = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'owner@example.com', password: 'correct horse battery staple' }),
+    });
+    const cookie = login.headers.get('set-cookie').split(';')[0];
+
+    const changed = await fetch(`${baseUrl}/api/company/inventory/${towId}/status`, {
+      method: 'PATCH',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ releaseStatus: 'ready_for_pickup' }),
+    });
+    assert.equal(changed.status, 200);
+    assert.equal(currentStatus, 'ready_for_pickup');
+    assert.equal(activityInsertions.length, 1);
+    assert.deepEqual(activityInsertions[0], [towId, companyId, ownerId, 'awaiting_payment', 'ready_for_pickup']);
+    assert.equal(auditInsertions, 1);
+
+    const noChange = await fetch(`${baseUrl}/api/company/inventory/${towId}/status`, {
+      method: 'PATCH',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ releaseStatus: 'ready_for_pickup' }),
+    });
+    assert.equal(noChange.status, 200);
+    assert.equal(activityInsertions.length, 1);
+    assert.equal(auditInsertions, 1);
+
+    const activity = await fetch(`${baseUrl}/api/company/inventory/${towId}/activity`, { headers: { cookie } });
+    assert.equal(activity.status, 200);
+    const body = await activity.json();
+    assert.equal(body.events[0].actor_name, 'Tow Owner');
+  } finally {
+    await new Promise((resolve) => ownerServer.close(resolve));
+  }
+});
+
 test('possible duplicate tow submissions create a fraud review event without blocking the tow', async () => {
   const sessionSecret = 'y'.repeat(32);
   const companyId = 'c1100000-0000-4000-8000-000000000001';
@@ -1133,6 +1293,14 @@ test('possible duplicate tow submissions create a fraud review event without blo
               rowCount: 1,
               rows: [{ id: 'e3100000-0000-4000-8000-000000000001', tracking_number: 'WTF-0123456789AB' }],
             };
+          }
+          if (sql.includes('INSERT INTO tow_activity_events')) {
+            assert.deepEqual(values, [
+              'e3100000-0000-4000-8000-000000000001',
+              companyId,
+              ownerId,
+            ]);
+            return { rowCount: 1, rows: [] };
           }
           if (sql.includes('FROM missing_vehicle_alerts')) return { rowCount: 0, rows: [] };
           if (sql.includes('INSERT INTO audit_log')) return { rowCount: 1, rows: [] };

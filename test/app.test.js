@@ -113,6 +113,110 @@ test('keeps company inventory behind authentication', async () => {
   assert.equal(response.status, 401);
 });
 
+test('administrator suspension requires a reason and writes it to the audit log', async () => {
+  const sessionSecret = 'a'.repeat(32);
+  const adminId = 'd6100000-0000-4000-8000-000000000001';
+  const companyId = 'c6100000-0000-4000-8000-000000000001';
+  const passwordHash = await hashPassword('correct horse battery staple');
+  let auditValues;
+  let revokedCompanySessions = false;
+  const pool = {
+    async query(sql, values = []) {
+      if (sql.includes('SELECT u.id, u.password_hash')) {
+        return {
+          rows: [{
+            id: adminId,
+            password_hash: passwordHash,
+            role: 'administrator',
+            partner_access_approved: true,
+          }],
+        };
+      }
+      if (sql.includes('INSERT INTO auth_sessions')) return { rows: [] };
+      if (sql.includes('FROM auth_sessions s')) {
+        return {
+          rows: [{
+            id: adminId,
+            company_id: null,
+            email: 'admin@example.com',
+            full_name: 'Administrator',
+            role: 'administrator',
+            active: true,
+            partner_access_approved: true,
+          }],
+        };
+      }
+      if (sql.includes('UPDATE companies SET status')) {
+        assert.equal(values[0], 'suspended');
+        assert.equal(values[1], 'Business verification expired');
+        assert.equal(values[2], companyId);
+        return { rows: [{ id: companyId, legal_name: 'Operator LLC', status: 'suspended' }] };
+      }
+      if (sql.includes('INSERT INTO audit_log')) {
+        auditValues = values;
+        return { rows: [] };
+      }
+      throw new Error(`Unexpected SQL in company suspension test: ${sql}`);
+    },
+    async connect() {
+      return {
+        async query(sql, values = []) {
+          if (['BEGIN', 'COMMIT', 'ROLLBACK'].includes(sql)) return { rows: [] };
+          if (sql.includes('UPDATE companies SET status')) {
+            assert.equal(values[0], 'suspended');
+            assert.equal(values[1], 'Business verification expired');
+            assert.equal(values[2], companyId);
+            return { rows: [{ id: companyId, legal_name: 'Operator LLC', status: 'suspended' }] };
+          }
+          if (sql.includes('DELETE FROM auth_sessions')) {
+            assert.equal(values[0], companyId);
+            revokedCompanySessions = true;
+            return { rowCount: 3, rows: [] };
+          }
+          if (sql.includes('INSERT INTO audit_log')) {
+            auditValues = values;
+            return { rows: [] };
+          }
+          throw new Error(`Unexpected transactional SQL in company suspension test: ${sql}`);
+        },
+        release() {},
+      };
+    },
+  };
+  const adminServer = createServer(createApp({ pool, sessionSecret }));
+  await new Promise((resolve) => adminServer.listen(0, '127.0.0.1', resolve));
+  const serverUrl = `http://127.0.0.1:${adminServer.address().port}`;
+  try {
+    const login = await fetch(`${serverUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'admin@example.com', password: 'correct horse battery staple' }),
+    });
+    const cookie = login.headers.get('set-cookie').split(';')[0];
+
+    const missingReason = await fetch(`${serverUrl}/api/admin/companies/${companyId}/review`, {
+      method: 'PATCH',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ status: 'suspended' }),
+    });
+    assert.equal(missingReason.status, 400);
+    assert.equal(auditValues, undefined);
+
+    const suspension = await fetch(`${serverUrl}/api/admin/companies/${companyId}/review`, {
+      method: 'PATCH',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ status: 'suspended', note: 'Business verification expired' }),
+    });
+    assert.equal(suspension.status, 200);
+    assert.equal((await suspension.json()).company.status, 'suspended');
+    assert.equal(auditValues[1], 'company.suspended');
+    assert.deepEqual(JSON.parse(auditValues[3]), { note: 'Business verification expired' });
+    assert.equal(revokedCompanySessions, true);
+  } finally {
+    await new Promise((resolve) => adminServer.close(resolve));
+  }
+});
+
 test('serves the installable PWA shell', async () => {
   const [page, manifest, worker] = await Promise.all([
     fetch(`${baseUrl}/`),

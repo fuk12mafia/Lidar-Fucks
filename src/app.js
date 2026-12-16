@@ -1382,20 +1382,47 @@ export function createApp({
     const parsed = validate(z.object({
       status: z.enum(['approved', 'rejected', 'suspended']),
       note: z.string().trim().max(500).optional(),
+    }).refine((value) => value.status !== 'suspended' || (value.note?.length ?? 0) >= 3, {
+      message: 'A suspension reason of at least 3 characters is required.',
     }), req.body);
     if (parsed.error) return sendValidationError(res, parsed.error);
+    const client = await pool.connect();
     try {
-      const { rows } = await pool.query(
+      await client.query('BEGIN');
+      const { rows } = await client.query(
         `UPDATE companies SET status = $1, review_note = $2,
            approved_at = CASE WHEN $1 = 'approved' THEN now() ELSE NULL END
          WHERE id = $3 RETURNING id, legal_name, status`,
         [parsed.data.status, parsed.data.note ?? null, req.params.id],
       );
-      if (!rows[0]) return res.status(404).json({ error: 'Company not found.' });
-      await audit(req.user, `company.${parsed.data.status}`, 'company', rows[0].id, { note: parsed.data.note ?? null });
+      if (!rows[0]) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ error: 'Company not found.' });
+      }
+      if (parsed.data.status === 'suspended') {
+        await client.query(
+          `DELETE FROM auth_sessions
+           WHERE user_id IN (SELECT id FROM users WHERE company_id = $1)`,
+          [rows[0].id],
+        );
+      }
+      await client.query(
+        `INSERT INTO audit_log (actor_id, company_id, action, entity_type, entity_id, details)
+         VALUES ($1, NULL, $2, 'company', $3, $4)`,
+        [
+          req.user.id,
+          `company.${parsed.data.status}`,
+          rows[0].id,
+          JSON.stringify({ note: parsed.data.note ?? null }),
+        ],
+      );
+      await client.query('COMMIT');
       res.json({ company: rows[0] });
     } catch (error) {
+      await client.query('ROLLBACK');
       next(error);
+    } finally {
+      client.release();
     }
   });
 

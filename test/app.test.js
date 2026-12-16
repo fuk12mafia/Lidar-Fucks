@@ -775,6 +775,7 @@ test('recovery readiness requires evidence and balance before release authorizat
   const claimId = 'ea100000-0000-4000-8000-000000000001';
   const passwordHash = await hashPassword('correct horse battery staple');
   let savedReadiness;
+  let claimStatus = 'submitted';
   const pool = {
     async query(sql) {
       if (sql.includes('SELECT u.id, u.password_hash')) {
@@ -802,10 +803,16 @@ test('recovery readiness requires evidence and balance before release authorizat
       return {
         async query(sql, values = []) {
           if (['BEGIN', 'COMMIT', 'ROLLBACK'].includes(sql)) return { rows: [] };
-          if (sql.includes('SELECT id, ownership_evidence_verified')) {
+          if (sql.includes('SELECT id, status, ownership_evidence_verified')) {
             assert.equal(values[0], claimId);
             assert.equal(values[1], companyId);
-            return { rows: [{ id: claimId, ownership_evidence_verified: false, balance_confirmed: false, release_authorized: false }] };
+            return { rows: [{
+              id: claimId,
+              status: claimStatus,
+              ownership_evidence_verified: false,
+              balance_confirmed: false,
+              release_authorized: false,
+            }] };
           }
           if (sql.includes('UPDATE recovery_claims SET')) {
             savedReadiness = values;
@@ -850,6 +857,21 @@ test('recovery readiness requires evidence and balance before release authorizat
     });
     assert.equal(unauthorized.status, 400);
     assert.match((await unauthorized.json()).error, /Ownership evidence and the release balance/);
+
+    const unapproved = await fetch(`${baseUrl}/api/company/recovery-claims/${claimId}/readiness`, {
+      method: 'PATCH',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        ownershipEvidenceVerified: true,
+        balanceConfirmed: true,
+        releaseAuthorized: true,
+        reviewNote: 'Evidence and balance verified for release',
+      }),
+    });
+    assert.equal(unapproved.status, 409);
+    assert.match((await unapproved.json()).error, /claim must be approved/);
+    assert.equal(savedReadiness, undefined);
+    claimStatus = 'approved';
 
     const verified = await fetch(`${baseUrl}/api/company/recovery-claims/${claimId}/readiness`, {
       method: 'PATCH',

@@ -1188,7 +1188,7 @@ export function createApp({
     try {
       await client.query('BEGIN');
       const current = await client.query(
-        `SELECT id, ownership_evidence_verified, balance_confirmed, release_authorized
+        `SELECT id, status, ownership_evidence_verified, balance_confirmed, release_authorized
          FROM recovery_claims
          WHERE id = $1 AND company_id = $2
          FOR UPDATE`,
@@ -1197,6 +1197,10 @@ export function createApp({
       if (!current.rows[0]) {
         await client.query('ROLLBACK');
         return res.status(404).json({ error: 'Recovery claim not found.' });
+      }
+      if (parsed.data.releaseAuthorized && current.rows[0].status !== 'approved') {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ error: 'The recovery claim must be approved before release can be authorized.' });
       }
       const { rows } = await client.query(
         `UPDATE recovery_claims SET

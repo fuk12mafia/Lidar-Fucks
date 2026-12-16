@@ -167,6 +167,9 @@ input::placeholder { color: #777; }
 .claim-record strong { font-size: 11px; }
 .claim-record span, .claim-record small, .claim-record p { color: #a6a39d; font-size: 10px; margin: 0; }
 .claim-actions { display: flex; flex-wrap: wrap; justify-content: end; gap: 6px; width: 290px; }
+.readiness-checklist { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; }
+.readiness-checklist span { padding: 4px 7px; border: 1px solid #484641; background: #242321; color: #aaa69f; font-size: 9px; text-transform: uppercase; }
+.readiness-checklist span.complete { border-color: #6f9d73; color: #b9d7bc; }
 .incident-list, .lookup-list { display: flex; flex-direction: column; }
 .incident-record { display: flex; justify-content: space-between; align-items: start; gap: 12px; padding: 12px 0; border-bottom: 1px solid #303030; }
 .incident-record > div:first-child { display: flex; flex-direction: column; gap: 5px; }

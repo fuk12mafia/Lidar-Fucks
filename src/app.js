@@ -1126,6 +1126,10 @@ export function createApp({
         `SELECT c.id, c.reference_number, c.claimant_name, c.claimant_email, c.claimant_phone,
                 c.relationship, c.ownership_attestation, c.evidence_reference, c.status,
                 c.review_note, c.created_at, c.reviewed_at,
+                c.ownership_evidence_verified, c.ownership_evidence_verified_at,
+                c.balance_confirmed, c.balance_confirmed_at,
+                c.release_authorized, c.release_authorized_at,
+                c.readiness_review_note,
                 t.tracking_number, t.make, t.model, t.license_plate, t.registration_state
          FROM recovery_claims c JOIN tow_events t ON t.id = c.tow_event_id
          WHERE c.company_id = $1
@@ -1161,6 +1165,86 @@ export function createApp({
       res.json({ claim: rows[0] });
     } catch (error) {
       next(error);
+    }
+  });
+
+  app.patch('/api/company/recovery-claims/:id/readiness', requireUser, allowRoles('company_owner', 'dispatcher'), requireApprovedCompany, async (req, res, next) => {
+    const claimId = z.string().uuid().safeParse(req.params.id);
+    if (!claimId.success) return sendValidationError(res, 'Choose a valid recovery claim.');
+    const parsed = validate(z.object({
+      ownershipEvidenceVerified: z.boolean(),
+      balanceConfirmed: z.boolean(),
+      releaseAuthorized: z.boolean(),
+      reviewNote: z.string().trim().min(3).max(1000),
+    }).refine((value) => !value.releaseAuthorized
+      || (value.ownershipEvidenceVerified && value.balanceConfirmed), {
+      message: 'Ownership evidence and the release balance must be confirmed before release authorization.',
+    }).refine((value) => value.ownershipEvidenceVerified && value.balanceConfirmed
+      ? true : value.releaseAuthorized === false, {
+      message: 'Clear release authorization before removing evidence or balance confirmation.',
+    }), req.body);
+    if (parsed.error) return sendValidationError(res, parsed.error);
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const current = await client.query(
+        `SELECT id, ownership_evidence_verified, balance_confirmed, release_authorized
+         FROM recovery_claims
+         WHERE id = $1 AND company_id = $2
+         FOR UPDATE`,
+        [claimId.data, req.user.company_id],
+      );
+      if (!current.rows[0]) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ error: 'Recovery claim not found.' });
+      }
+      const { rows } = await client.query(
+        `UPDATE recovery_claims SET
+           ownership_evidence_verified = $1,
+           ownership_evidence_verified_at = CASE WHEN $1 THEN COALESCE(ownership_evidence_verified_at, now()) ELSE NULL END,
+           ownership_evidence_verified_by = CASE WHEN $1 THEN COALESCE(ownership_evidence_verified_by, $6) ELSE NULL END,
+           balance_confirmed = $2,
+           balance_confirmed_at = CASE WHEN $2 THEN COALESCE(balance_confirmed_at, now()) ELSE NULL END,
+           balance_confirmed_by = CASE WHEN $2 THEN COALESCE(balance_confirmed_by, $6) ELSE NULL END,
+           release_authorized = $3,
+           release_authorized_at = CASE WHEN $3 THEN COALESCE(release_authorized_at, now()) ELSE NULL END,
+           release_authorized_by = CASE WHEN $3 THEN COALESCE(release_authorized_by, $6) ELSE NULL END,
+           readiness_review_note = $4
+         WHERE id = $5 AND company_id = $7
+         RETURNING id, reference_number, ownership_evidence_verified, balance_confirmed,
+                   release_authorized, readiness_review_note`,
+        [
+          parsed.data.ownershipEvidenceVerified,
+          parsed.data.balanceConfirmed,
+          parsed.data.releaseAuthorized,
+          parsed.data.reviewNote,
+          claimId.data,
+          req.user.id,
+          req.user.company_id,
+        ],
+      );
+      await client.query(
+        `INSERT INTO audit_log (actor_id, company_id, action, entity_type, entity_id, details)
+         VALUES ($1, $2, 'recovery_claim.readiness_updated', 'recovery_claim', $3, $4)`,
+        [
+          req.user.id,
+          req.user.company_id,
+          rows[0].id,
+          JSON.stringify({
+            ownershipEvidenceVerified: rows[0].ownership_evidence_verified,
+            balanceConfirmed: rows[0].balance_confirmed,
+            releaseAuthorized: rows[0].release_authorized,
+            reviewNote: rows[0].readiness_review_note,
+          }),
+        ],
+      );
+      await client.query('COMMIT');
+      res.json({ claim: rows[0] });
+    } catch (error) {
+      await client.query('ROLLBACK');
+      next(error);
+    } finally {
+      client.release();
     }
   });
 

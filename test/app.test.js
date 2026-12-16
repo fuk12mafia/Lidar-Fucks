@@ -768,6 +768,109 @@ test('driver inventory uses company-scoped keyset pagination and only includes t
   }
 });
 
+test('recovery readiness requires evidence and balance before release authorization', async () => {
+  const sessionSecret = 'e'.repeat(32);
+  const companyId = 'c8100000-0000-4000-8000-000000000001';
+  const ownerId = 'd9100000-0000-4000-8000-000000000001';
+  const claimId = 'ea100000-0000-4000-8000-000000000001';
+  const passwordHash = await hashPassword('correct horse battery staple');
+  let savedReadiness;
+  const pool = {
+    async query(sql) {
+      if (sql.includes('SELECT u.id, u.password_hash')) {
+        return { rows: [{ id: ownerId, password_hash: passwordHash }] };
+      }
+      if (sql.includes('INSERT INTO auth_sessions')) return { rows: [] };
+      if (sql.includes('FROM auth_sessions s')) {
+        return {
+          rows: [{
+            id: ownerId,
+            company_id: companyId,
+            email: 'owner@example.com',
+            full_name: 'Tow Owner',
+            role: 'company_owner',
+            active: true,
+            partner_access_approved: true,
+            company_status: 'approved',
+            company_name: 'Operator',
+          }],
+        };
+      }
+      throw new Error(`Unexpected SQL in recovery readiness test: ${sql}`);
+    },
+    async connect() {
+      return {
+        async query(sql, values = []) {
+          if (['BEGIN', 'COMMIT', 'ROLLBACK'].includes(sql)) return { rows: [] };
+          if (sql.includes('SELECT id, ownership_evidence_verified')) {
+            assert.equal(values[0], claimId);
+            assert.equal(values[1], companyId);
+            return { rows: [{ id: claimId, ownership_evidence_verified: false, balance_confirmed: false, release_authorized: false }] };
+          }
+          if (sql.includes('UPDATE recovery_claims SET')) {
+            savedReadiness = values;
+            return {
+              rows: [{
+                id: claimId,
+                reference_number: 'CLM-0123456789',
+                ownership_evidence_verified: values[0],
+                balance_confirmed: values[1],
+                release_authorized: values[2],
+                readiness_review_note: values[3],
+              }],
+            };
+          }
+          if (sql.includes('INSERT INTO audit_log')) return { rows: [] };
+          throw new Error(`Unexpected transactional SQL in recovery readiness test: ${sql}`);
+        },
+        release() {},
+      };
+    },
+  };
+  const readinessServer = createServer(createApp({ pool, sessionSecret }));
+  await new Promise((resolve) => readinessServer.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${readinessServer.address().port}`;
+  try {
+    const login = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'owner@example.com', password: 'correct horse battery staple' }),
+    });
+    const cookie = login.headers.get('set-cookie').split(';')[0];
+
+    const unauthorized = await fetch(`${baseUrl}/api/company/recovery-claims/${claimId}/readiness`, {
+      method: 'PATCH',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        ownershipEvidenceVerified: true,
+        balanceConfirmed: false,
+        releaseAuthorized: true,
+        reviewNote: 'Evidence verified but balance not confirmed',
+      }),
+    });
+    assert.equal(unauthorized.status, 400);
+    assert.match((await unauthorized.json()).error, /Ownership evidence and the release balance/);
+
+    const verified = await fetch(`${baseUrl}/api/company/recovery-claims/${claimId}/readiness`, {
+      method: 'PATCH',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        ownershipEvidenceVerified: true,
+        balanceConfirmed: true,
+        releaseAuthorized: true,
+        reviewNote: 'Evidence and balance verified for release',
+      }),
+    });
+    assert.equal(verified.status, 200);
+    assert.equal(savedReadiness[0], true);
+    assert.equal(savedReadiness[1], true);
+    assert.equal(savedReadiness[2], true);
+    assert.equal((await verified.json()).claim.release_authorized, true);
+  } finally {
+    await new Promise((resolve) => readinessServer.close(resolve));
+  }
+});
+
 test('public recovery claims require an active tracking number and ownership attestation', async () => {
   const towId = 'c1100000-0000-4000-8000-000000000001';
   const companyId = 'd1100000-0000-4000-8000-000000000001';

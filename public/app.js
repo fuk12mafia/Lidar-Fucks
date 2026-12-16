@@ -337,8 +337,11 @@ function companyPortalHtml(company, facilities, inventoryPage, billing, members,
           <small>${escapeHtml(claim.relationship.replaceAll('_', ' '))} · ${escapeHtml(claim.tracking_number)} · ${escapeHtml([claim.make, claim.model].filter(Boolean).join(' '))}</small>
           ${claim.evidence_reference ? `<p>Evidence reference: ${escapeHtml(claim.evidence_reference)}</p>` : ''}
           ${claim.review_note ? `<p>Review: ${escapeHtml(claim.review_note)}</p>` : ''}
+          ${claim.readiness_review_note ? `<p>Readiness: ${escapeHtml(claim.readiness_review_note)}</p>` : ''}
+          <div class="readiness-checklist"><span class="${claim.ownership_evidence_verified ? 'complete' : ''}">Ownership evidence ${claim.ownership_evidence_verified ? 'verified' : 'not verified'}</span><span class="${claim.balance_confirmed ? 'complete' : ''}">Balance ${claim.balance_confirmed ? 'confirmed' : 'not confirmed'}</span><span class="${claim.release_authorized ? 'complete' : ''}">Release ${claim.release_authorized ? 'authorized' : 'not authorized'}</span></div>
         </div>
         <div class="claim-actions"><span class="status-chip">${escapeHtml(claim.status.replaceAll('_', ' '))}</span>
+          <button class="button button-outline button-small" data-readiness="${escapeHtml(claim.id)}" type="button">Update readiness</button>
           ${claim.status === 'submitted' || claim.status === 'needs_evidence' ? `
             <button class="button button-dark button-small" data-claim-status="${escapeHtml(claim.id)}" data-next-status="needs_evidence" type="button">Request evidence</button>
             <button class="button button-orange button-small" data-claim-status="${escapeHtml(claim.id)}" data-next-status="approved" type="button">Approve claim</button>
@@ -625,6 +628,28 @@ document.addEventListener('click', async (event) => {
     );
     if (!reviewNote || reviewNote.trim().length < 3) {
       toast('A review note of at least 3 characters is required.', true);
+      return;
+    }
+    const readinessReview = event.target.closest('[data-readiness]');
+    if (readinessReview) {
+      const ownershipEvidenceVerified = window.confirm('Confirm that ownership evidence was verified by the towing company?');
+      const balanceConfirmed = window.confirm('Confirm that the release balance was verified? This does not process a payment.');
+      const releaseAuthorized = ownershipEvidenceVerified && balanceConfirmed
+        ? window.confirm('Authorize release? This confirms readiness only and must still be followed by company procedures.')
+        : false;
+      const reviewNote = window.prompt('Recovery readiness review note:', '');
+      if (!reviewNote || reviewNote.trim().length < 3) {
+        toast('A readiness review note of at least 3 characters is required.', true);
+        return;
+      }
+      try {
+        await api(`/api/company/recovery-claims/${readinessReview.dataset.readiness}/readiness`, {
+          method: 'PATCH',
+          body: JSON.stringify({ ownershipEvidenceVerified, balanceConfirmed, releaseAuthorized, reviewNote }),
+        });
+        await openPortal();
+        toast('Recovery readiness checklist updated.');
+      } catch (error) { toast(error.message, true); }
       return;
     }
     try {

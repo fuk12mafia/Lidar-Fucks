@@ -962,6 +962,12 @@ export function createApp({
           parsed.data.color ?? '', parsed.data.year ?? null, parsed.data.county, parsed.data.towDate,
           parsed.data.reason, parsed.data.dailyRateCents],
       );
+      await client.query(
+        `INSERT INTO tow_activity_events
+           (tow_event_id, company_id, actor_id, event_type, to_status)
+         VALUES ($1, $2, $3, 'tow_recorded', 'awaiting_payment')`,
+        [result.rows[0].id, req.user.company_id, req.user.id],
+      );
       const matchingAlerts = await client.query(
         `SELECT a.id, a.email
          FROM missing_vehicle_alerts a
@@ -1021,17 +1027,94 @@ export function createApp({
   app.patch('/api/company/inventory/:id/status', requireUser, allowRoles('company_owner', 'dispatcher'), requireApprovedCompany, async (req, res, next) => {
     const parsed = validate(z.object({ releaseStatus: z.enum(['awaiting_payment', 'ready_for_pickup', 'released']) }), req.body);
     if (parsed.error) return sendValidationError(res, parsed.error);
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const current = await client.query(
+        `SELECT id, tracking_number, release_status
+         FROM tow_events WHERE id = $1 AND company_id = $2 FOR UPDATE`,
+        [req.params.id, req.user.company_id],
+      );
+      if (!current.rows[0]) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ error: 'Vehicle record not found.' });
+      }
+      const previousStatus = current.rows[0].release_status;
+      if (previousStatus !== parsed.data.releaseStatus) {
+        const { rows } = await client.query(
+          `UPDATE tow_events SET release_status = $1,
+             released_at = CASE WHEN $1 = 'released' THEN now() ELSE NULL END
+           WHERE id = $2 AND company_id = $3
+           RETURNING id, tracking_number, release_status`,
+          [parsed.data.releaseStatus, req.params.id, req.user.company_id],
+        );
+        await client.query(
+          `INSERT INTO tow_activity_events
+             (tow_event_id, company_id, actor_id, event_type, from_status, to_status)
+           VALUES ($1, $2, $3, 'status_changed', $4, $5)`,
+          [rows[0].id, req.user.company_id, req.user.id, previousStatus, rows[0].release_status],
+        );
+        await client.query(
+          `INSERT INTO audit_log (actor_id, company_id, action, entity_type, entity_id, details)
+           VALUES ($1, $2, 'tow.status_changed', 'tow_event', $3, $4)`,
+          [req.user.id, req.user.company_id, rows[0].id, JSON.stringify({
+            previousReleaseStatus: previousStatus,
+            releaseStatus: rows[0].release_status,
+          })],
+        );
+        await client.query('COMMIT');
+        return res.json({ tow: rows[0] });
+      }
+      await client.query('COMMIT');
+      res.json({ tow: current.rows[0] });
+    } catch (error) {
+      await client.query('ROLLBACK');
+      next(error);
+    } finally {
+      client.release();
+    }
+  });
+
+  app.get('/api/company/inventory/:id/activity', requireUser, allowRoles('company_owner', 'dispatcher', 'driver'), requireApprovedCompany, async (req, res, next) => {
+    const towId = z.string().uuid().safeParse(req.params.id);
+    if (!towId.success) return sendValidationError(res, 'Choose a valid vehicle record.');
     try {
       const { rows } = await pool.query(
-        `UPDATE tow_events SET release_status = $1,
-           released_at = CASE WHEN $1 = 'released' THEN now() ELSE NULL END
-         WHERE id = $2 AND company_id = $3
-         RETURNING id, tracking_number, release_status`,
-        [parsed.data.releaseStatus, req.params.id, req.user.company_id],
+        `SELECT a.event_type, a.from_status, a.to_status, a.created_at,
+                u.full_name AS actor_name
+         FROM tow_activity_events a
+         JOIN tow_events t ON t.id = a.tow_event_id AND t.company_id = a.company_id
+         LEFT JOIN users u ON u.id = a.actor_id
+         WHERE a.tow_event_id = $1 AND a.company_id = $2
+           AND ($3 <> 'driver' OR t.created_by = $4)
+         ORDER BY a.created_at DESC, a.id DESC LIMIT 100`,
+        [towId.data, req.user.company_id, req.user.role, req.user.id],
       );
-      if (!rows[0]) return res.status(404).json({ error: 'Vehicle record not found.' });
-      await audit(req.user, 'tow.status_changed', 'tow_event', rows[0].id, { releaseStatus: rows[0].release_status });
-      res.json({ tow: rows[0] });
+      if (!rows.length) return res.status(404).json({ error: 'Vehicle activity not found.' });
+      res.json({ events: rows });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.get('/api/recovery/:trackingNumber/activity', publicSearchLimiter, async (req, res, next) => {
+    if (!/^WTF-[A-F0-9]{12}$/.test(req.params.trackingNumber)) {
+      return res.status(404).json({ error: 'Vehicle activity not found.' });
+    }
+    try {
+      const { rows } = await pool.query(
+        `SELECT a.event_type, a.from_status, a.to_status, a.created_at
+         FROM tow_events t
+         JOIN companies c ON c.id = t.company_id AND c.status = 'approved'
+         JOIN tow_activity_events a
+           ON a.tow_event_id = t.id AND a.company_id = t.company_id
+         WHERE t.tracking_number = $1 AND t.release_status <> 'released'
+         ORDER BY a.created_at DESC, a.id DESC LIMIT 100`,
+        [req.params.trackingNumber],
+      );
+      if (!rows.length) return res.status(404).json({ error: 'Vehicle activity not found.' });
+      res.set('Cache-Control', 'no-store');
+      res.json({ events: rows });
     } catch (error) {
       next(error);
     }

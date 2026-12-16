@@ -812,6 +812,7 @@ test('recovery readiness requires evidence and balance before release authorizat
               ownership_evidence_verified: false,
               balance_confirmed: false,
               release_authorized: false,
+              release_balance_cents: 25000,
             }] };
           }
           if (sql.includes('UPDATE recovery_claims SET')) {
@@ -865,6 +866,7 @@ test('recovery readiness requires evidence and balance before release authorizat
         ownershipEvidenceVerified: true,
         balanceConfirmed: true,
         releaseAuthorized: true,
+        releaseBalanceCents: 25000,
         reviewNote: 'Evidence and balance verified for release',
       }),
     });
@@ -890,6 +892,87 @@ test('recovery readiness requires evidence and balance before release authorizat
     assert.equal((await verified.json()).claim.release_authorized, true);
   } finally {
     await new Promise((resolve) => readinessServer.close(resolve));
+  }
+});
+
+test('approved recovery claim can create a server-priced Stripe payment checkout', async () => {
+  const claimId = 'e2100000-0000-4000-8000-000000000001';
+  const towId = 'd2100000-0000-4000-8000-000000000001';
+  const companyId = 'c2100000-0000-4000-8000-000000000001';
+  const paymentId = 'f2100000-0000-4000-8000-000000000001';
+  let checkoutArguments;
+  const pool = {
+    async connect() {
+      return {
+        async query(sql, values = []) {
+          if (['BEGIN', 'COMMIT', 'ROLLBACK'].includes(sql)) return { rows: [] };
+          if (sql.includes('FROM recovery_claims c') && sql.includes('FOR UPDATE OF c')) {
+            return {
+              rows: [{
+                id: claimId,
+                tow_event_id: towId,
+                company_id: companyId,
+                claimant_email: 'claimant@example.com',
+                status: 'approved',
+                ownership_evidence_verified: true,
+                balance_confirmed: true,
+                release_authorized: true,
+                release_balance_cents: 25000,
+                tracking_number: 'WTF-0123456789AB',
+                release_status: 'ready_for_pickup',
+                company_status: 'approved',
+              }],
+            };
+          }
+          if (sql.includes('FROM recovery_payments')) {
+            return { rows: [] };
+          }
+          if (sql.includes('INSERT INTO recovery_payments')) {
+            assert.equal(values[3], 25000);
+            return { rows: [{ id: paymentId }] };
+          }
+          if (sql.includes('UPDATE recovery_payments SET stripe_session_id')) {
+            assert.equal(values[0], paymentId);
+            return { rows: [] };
+          }
+          if (sql.includes('INSERT INTO audit_log')) return { rows: [] };
+          throw new Error(`Unexpected transactional SQL in recovery payment test: ${sql}`);
+        },
+        release() {},
+      };
+    },
+  };
+  const stripe = {
+    checkout: {
+      sessions: {
+        async create(options) {
+          checkoutArguments = options;
+          return { id: 'cs_recovery_test', url: 'https://checkout.stripe.com/recovery-test' };
+        },
+      },
+    },
+  };
+  const paymentServer = createServer(createApp({
+    pool,
+    sessionSecret: 'f'.repeat(32),
+    stripe,
+    stripeWebhookSecret: 'whsec_recovery',
+    appBaseUrl: 'https://wtftowed.example',
+  }));
+  await new Promise((resolve) => paymentServer.listen(0, '127.0.0.1', resolve));
+  try {
+    const response = await fetch(`http://127.0.0.1:${paymentServer.address().port}/api/recovery-claims/CLM-0123456789/payment`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'claimant@example.com' }),
+    });
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).url, 'https://checkout.stripe.com/recovery-test');
+    assert.equal(checkoutArguments.mode, 'payment');
+    assert.equal(checkoutArguments.line_items[0].price_data.unit_amount, 25000);
+    assert.equal(checkoutArguments.metadata.payment_kind, 'recovery_payment');
+  } finally {
+    await new Promise((resolve) => paymentServer.close(resolve));
   }
 });
 

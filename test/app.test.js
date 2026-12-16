@@ -1260,6 +1260,7 @@ test('company tow status changes atomically record previous and new statuses', a
   const activityInsertions = [];
   let currentStatus = 'awaiting_payment';
   let auditInsertions = 0;
+  let releaseAuthorized = false;
   const pool = {
     async query(sql) {
       if (sql.includes('SELECT u.id, u.password_hash')) {
@@ -1316,6 +1317,10 @@ test('company tow status changes atomically record previous and new statuses', a
               rows: [{ id: towId, tracking_number: 'WTF-0123456789AB', release_status: currentStatus }],
             };
           }
+          if (sql.includes('FROM recovery_claims') && sql.includes('release_authorized = true')) {
+            assert.deepEqual(values, [towId, companyId]);
+            return { rowCount: releaseAuthorized ? 1 : 0, rows: releaseAuthorized ? [{ id: 'ea100000-0000-4000-8000-000000000001' }] : [] };
+          }
           if (sql.includes('INSERT INTO tow_activity_events')) {
             activityInsertions.push(values);
             return { rows: [] };
@@ -1365,6 +1370,28 @@ test('company tow status changes atomically record previous and new statuses', a
     assert.equal(activity.status, 200);
     const body = await activity.json();
     assert.equal(body.events[0].actor_name, 'Tow Owner');
+
+    const blockedRelease = await fetch(`${baseUrl}/api/company/inventory/${towId}/status`, {
+      method: 'PATCH',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ releaseStatus: 'released' }),
+    });
+    assert.equal(blockedRelease.status, 409);
+    assert.match((await blockedRelease.json()).error, /Release requires an approved claim/);
+    assert.equal(currentStatus, 'ready_for_pickup');
+    assert.equal(activityInsertions.length, 1);
+
+    releaseAuthorized = true;
+    const released = await fetch(`${baseUrl}/api/company/inventory/${towId}/status`, {
+      method: 'PATCH',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ releaseStatus: 'released' }),
+    });
+    assert.equal(released.status, 200);
+    assert.equal(currentStatus, 'released');
+    assert.equal(activityInsertions.length, 2);
+    assert.deepEqual(activityInsertions[1], [towId, companyId, ownerId, 'ready_for_pickup', 'released']);
+    assert.equal(auditInsertions, 2);
   } finally {
     await new Promise((resolve) => ownerServer.close(resolve));
   }

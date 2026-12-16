@@ -1041,6 +1041,27 @@ export function createApp({
       }
       const previousStatus = current.rows[0].release_status;
       if (previousStatus !== parsed.data.releaseStatus) {
+        if (parsed.data.releaseStatus === 'released') {
+          const releaseReadiness = await client.query(
+            `SELECT id
+             FROM recovery_claims
+             WHERE tow_event_id = $1 AND company_id = $2
+               AND status = 'approved'
+               AND ownership_evidence_verified = true
+               AND balance_confirmed = true
+               AND release_authorized = true
+             ORDER BY id
+             LIMIT 1
+             FOR UPDATE`,
+            [req.params.id, req.user.company_id],
+          );
+          if (!releaseReadiness.rowCount) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({
+              error: 'Release requires an approved claim with verified ownership evidence, confirmed balance, and release authorization.',
+            });
+          }
+        }
         const { rows } = await client.query(
           `UPDATE tow_events SET release_status = $1,
              released_at = CASE WHEN $1 = 'released' THEN now() ELSE NULL END

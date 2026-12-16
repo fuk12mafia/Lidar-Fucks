@@ -113,6 +113,47 @@ test('keeps company inventory behind authentication', async () => {
   assert.equal(response.status, 401);
 });
 
+test('suspended companies cannot create a new sign-in session', async () => {
+  const sessionSecret = 'b'.repeat(32);
+  const userId = 'd7100000-0000-4000-8000-000000000001';
+  const passwordHash = await hashPassword('correct horse battery staple');
+  let sessionCreated = false;
+  const pool = {
+    async query(sql, values = []) {
+      if (sql.includes('SELECT u.id, u.password_hash')) {
+        return {
+          rows: [{
+            id: userId,
+            password_hash: passwordHash,
+            role: 'company_owner',
+            partner_access_approved: true,
+            company_status: 'suspended',
+          }],
+        };
+      }
+      if (sql.includes('INSERT INTO auth_sessions')) {
+        sessionCreated = true;
+        return { rows: [] };
+      }
+      throw new Error(`Unexpected SQL in suspended-login test: ${sql}`);
+    },
+  };
+  const suspendedServer = createServer(createApp({ pool, sessionSecret }));
+  await new Promise((resolve) => suspendedServer.listen(0, '127.0.0.1', resolve));
+  try {
+    const response = await fetch(`http://127.0.0.1:${suspendedServer.address().port}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'owner@example.com', password: 'correct horse battery staple' }),
+    });
+    assert.equal(response.status, 403);
+    assert.match((await response.json()).error, /company account is suspended/);
+    assert.equal(sessionCreated, false);
+  } finally {
+    await new Promise((resolve) => suspendedServer.close(resolve));
+  }
+});
+
 test('administrator suspension requires a reason and writes it to the audit log', async () => {
   const sessionSecret = 'a'.repeat(32);
   const adminId = 'd6100000-0000-4000-8000-000000000001';

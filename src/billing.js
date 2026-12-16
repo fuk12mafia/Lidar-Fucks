@@ -76,6 +76,14 @@ export async function processStripeWebhook({ pool, event, stripePriceIds }) {
             JSON.stringify({ paymentId: paymentId.data, amountCents: object.amount_total }),
           ],
         );
+        await client.query(
+          `INSERT INTO recovery_claim_notifications (claim_id, email, notification_type)
+           SELECT id, claimant_email, 'payment_paid'
+           FROM recovery_claims
+           WHERE id = $1 AND claimant_email IS NOT NULL
+           ON CONFLICT (claim_id, notification_type) DO NOTHING`,
+          [claimId.data],
+        );
       }
     }
 

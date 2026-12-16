@@ -697,6 +697,52 @@ export function createApp({
     }
   });
 
+  app.post('/api/recovery-claims/:reference/status', claimLimiter, async (req, res, next) => {
+    const reference = z.string().regex(/^CLM-[A-F0-9]{10}$/).safeParse(req.params.reference);
+    if (!reference.success) return sendValidationError(res, 'Enter a valid claim reference.');
+    const parsed = validate(z.object({ email: emailSchema }), req.body);
+    if (parsed.error) return sendValidationError(res, parsed.error);
+    try {
+      const { rows } = await pool.query(
+        `SELECT c.reference_number, c.status, c.created_at, c.reviewed_at,
+                c.ownership_evidence_verified, c.balance_confirmed, c.release_authorized,
+                c.release_balance_cents, t.release_status, co.status AS company_status,
+                COALESCE(rp.status, 'none') AS payment_status
+         FROM recovery_claims c
+         JOIN tow_events t ON t.id = c.tow_event_id
+         JOIN companies co ON co.id = c.company_id
+         LEFT JOIN recovery_payments rp ON rp.claim_id = c.id
+         WHERE c.reference_number = $1 AND c.claimant_email = $2`,
+        [reference.data, parsed.data.email],
+      );
+      const claim = rows[0];
+      if (!claim) return res.status(404).json({ error: 'Recovery claim not found.' });
+      const paymentAvailable = billingConfigured
+        && claim.company_status === 'approved'
+        && claim.release_status !== 'released'
+        && claim.status === 'approved'
+        && claim.ownership_evidence_verified
+        && claim.balance_confirmed
+        && claim.release_authorized
+        && claim.release_balance_cents > 0
+        && !['pending', 'paid'].includes(claim.payment_status);
+      res.json({
+        claim: {
+          referenceNumber: claim.reference_number,
+          status: claim.status,
+          createdAt: claim.created_at,
+          reviewedAt: claim.reviewed_at,
+          paymentStatus: claim.payment_status,
+          released: claim.release_status === 'released',
+          paymentAvailable,
+          paymentConfigured: billingConfigured,
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
   app.post('/api/recovery-claims/:reference/payment', claimLimiter, async (req, res, next) => {
     if (!billingConfigured || !stripe) {
       return res.status(503).json({ error: 'Recovery payments are not configured in this environment.' });
@@ -1299,6 +1345,14 @@ export function createApp({
       await audit(req.user, `recovery_claim.${parsed.data.status}`, 'recovery_claim', rows[0].id, {
         referenceNumber: rows[0].reference_number,
       });
+      await pool.query(
+        `INSERT INTO recovery_claim_notifications (claim_id, email, notification_type)
+         SELECT id, claimant_email, $2::text
+         FROM recovery_claims
+         WHERE id = $1 AND claimant_email IS NOT NULL
+         ON CONFLICT (claim_id, notification_type) DO NOTHING`,
+        [rows[0].id, parsed.data.status],
+      );
       res.json({ claim: rows[0] });
     } catch (error) {
       next(error);
@@ -1363,7 +1417,7 @@ export function createApp({
            readiness_review_note = $4
          WHERE id = $5 AND company_id = $7
          RETURNING id, reference_number, ownership_evidence_verified, balance_confirmed,
-                   release_authorized, release_balance_cents, readiness_review_note`,
+                   release_authorized, release_balance_cents, readiness_review_note, status`,
         [
           parsed.data.ownershipEvidenceVerified,
           parsed.data.balanceConfirmed,
@@ -1390,6 +1444,19 @@ export function createApp({
           }),
         ],
       );
+      if (rows[0].status === 'approved'
+        && rows[0].ownership_evidence_verified
+        && rows[0].balance_confirmed
+        && rows[0].release_authorized) {
+        await client.query(
+          `INSERT INTO recovery_claim_notifications (claim_id, email, notification_type)
+           SELECT id, claimant_email, 'payment_ready'
+           FROM recovery_claims
+           WHERE id = $1 AND claimant_email IS NOT NULL
+           ON CONFLICT (claim_id, notification_type) DO NOTHING`,
+          [rows[0].id],
+        );
+      }
       await client.query('COMMIT');
       res.json({ claim: rows[0] });
     } catch (error) {

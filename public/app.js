@@ -43,7 +43,7 @@ async function api(url, options = {}) {
 
 function openDialog(dialog) {
   activeDialog = dialog;
-  dialog.showModal();
+  if (!dialog.open) dialog.showModal();
 }
 
 function closeDialog(dialog) {
@@ -139,6 +139,49 @@ function showRecoveryPayment(claimReference, claimantEmail) {
       <button class="button button-orange" type="submit">Continue to secure payment</button>
     </form>`;
   openDialog($('#auth-dialog'));
+}
+
+function showRecoveryLookup(claimReference = '', claimantEmail = '') {
+  $('#auth-content').innerHTML = `
+    <p class="eyebrow">RECOVERY CLAIM</p>
+    <h2>Check your claim status.</h2>
+    <p class="muted">Enter the reference from your submission and the same email address used on the claim. This lookup does not reveal vehicle or facility details.</p>
+    <form class="stack-form" data-form="recovery-status">
+      <label>Claim reference<input name="claimReference" value="${escapeHtml(claimReference)}" required pattern="CLM-[A-F0-9]{10}" maxlength="14"></label>
+      <label>Claimant email<input name="email" type="email" value="${escapeHtml(claimantEmail)}" autocomplete="email" required></label>
+      <button class="button button-orange" type="submit">Check status</button>
+    </form>
+    <div id="claim-status-result" class="claim-status-result" aria-live="polite"></div>`;
+  openDialog($('#auth-dialog'));
+}
+
+function renderRecoveryStatus(claim) {
+  const result = $('#claim-status-result');
+  if (!result) return;
+  const statusText = ({
+    submitted: 'Submitted — waiting for company review.',
+    needs_evidence: 'The company needs more evidence. Contact the towing company using its verified contact information.',
+    approved: 'Approved — final release checks are being completed.',
+    rejected: 'The claim was not approved. Contact the towing company using its verified contact information.',
+  })[claim.status] ?? 'Claim status is being reviewed.';
+  let message = statusText;
+  if (claim.released) {
+    message = 'The vehicle is marked released. Contact the towing company if you need help with pickup arrangements.';
+  } else if (claim.paymentStatus === 'paid') {
+    message = 'Payment is confirmed. Contact the towing company to arrange pickup; payment does not automatically release a vehicle.';
+  } else if (claim.paymentStatus === 'pending') {
+    message = 'A payment session is awaiting confirmation. If you did not complete checkout, contact the towing company for assistance.';
+  } else if (claim.paymentAvailable) {
+    message = 'Your claim is approved and ready for secure payment.';
+  } else if (claim.status === 'approved' && !claim.paymentConfigured) {
+    message = 'Your claim is approved, but online payments are not configured here. Contact the towing company for next steps.';
+  }
+  result.innerHTML = `
+    <article class="notice">
+      <strong>${escapeHtml(claim.referenceNumber)} · ${escapeHtml(claim.status.replaceAll('_', ' '))}</strong>
+      <p>${escapeHtml(message)}</p>
+      ${claim.paymentAvailable ? '<button class="button button-orange" type="button" data-claim-pay>Continue to secure payment</button>' : ''}
+    </article>`;
 }
 
 function formatStatus(status) {
@@ -577,6 +620,16 @@ document.addEventListener('click', async (event) => {
     showAuth('login');
     return;
   }
+  if (event.target.closest('#check-claim-status')) {
+    showRecoveryLookup();
+    return;
+  }
+  const payClaim = event.target.closest('[data-claim-pay]');
+  if (payClaim) {
+    const form = $('#auth-content form[data-form="recovery-status"]');
+    showRecoveryPayment(form.elements.claimReference.value, form.elements.email.value);
+    return;
+  }
   const recoveryButton = event.target.closest('[data-recovery-tracking]');
   if (recoveryButton) {
     showRecoveryClaim(recoveryButton.dataset.recoveryTracking);
@@ -861,9 +914,19 @@ document.addEventListener('submit', async (event) => {
     } else if (formType === 'recovery-claim') {
       Object.keys(values).forEach((key) => { if (values[key] === '') delete values[key]; });
       const result = await api('/api/recovery-claims', { method: 'POST', body: JSON.stringify(values) });
-      closeDialog($('#auth-dialog'));
       toast(`Claim ${result.claim.referenceNumber} submitted for towing-company review.`);
-      showRecoveryPayment(result.claim.referenceNumber, values.email);
+      showRecoveryLookup(result.claim.referenceNumber, values.email);
+      const status = await api(`/api/recovery-claims/${encodeURIComponent(result.claim.referenceNumber)}/status`, {
+        method: 'POST',
+        body: JSON.stringify({ email: values.email }),
+      });
+      renderRecoveryStatus(status.claim);
+    } else if (formType === 'recovery-status') {
+      const status = await api(`/api/recovery-claims/${encodeURIComponent(values.claimReference)}/status`, {
+        method: 'POST',
+        body: JSON.stringify({ email: values.email }),
+      });
+      renderRecoveryStatus(status.claim);
     } else if (formType === 'recovery-payment') {
       const result = await api(`/api/recovery-claims/${encodeURIComponent(values.claimReference)}/payment`, {
         method: 'POST',
@@ -947,5 +1010,14 @@ if (billingReturn) {
     returned: 'You returned from the billing portal. Your billing details are up to date.',
   };
   if (billingMessages[billingReturn]) toast(billingMessages[billingReturn]);
+  history.replaceState(null, '', `${location.pathname}${location.hash}`);
+}
+const recoveryReturn = new URLSearchParams(location.search).get('recovery');
+const recoveryReference = new URLSearchParams(location.search).get('claim') ?? '';
+if (recoveryReturn && /^CLM-[A-F0-9]{10}$/.test(recoveryReference)) {
+  toast(recoveryReturn === 'success'
+    ? 'Checkout returned. Confirm your claim status below; payment updates after Stripe confirms it.'
+    : 'Checkout was cancelled. You can check your claim status or contact the towing company.');
+  showRecoveryLookup(recoveryReference);
   history.replaceState(null, '', `${location.pathname}${location.hash}`);
 }

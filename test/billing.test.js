@@ -166,6 +166,7 @@ test('recovery checkout marks only an eligible paid claim as paid', async () => 
   assert.equal(update.values[6], 25000);
   assert.match(update.sql, /release_authorized = true/);
   assert.ok(pool.statements.some(({ sql }) => sql.includes('recovery_payment.paid')));
+  assert.ok(pool.statements.some(({ sql }) => sql.includes('recovery_claim_notifications') && sql.includes("'payment_paid'")));
 });
 
 test('verifies Stripe webhook signatures against the original request body', async () => {

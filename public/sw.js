@@ -1,4 +1,4 @@
-const CACHE_NAME = 'wtf-towed-shell-v1';
+const CACHE_NAME = 'wtf-towed-shell-v2';
 const APP_SHELL = ['/', '/styles.css', '/app.js', '/manifest.webmanifest', '/icon.svg'];
 
 self.addEventListener('install', (event) => {

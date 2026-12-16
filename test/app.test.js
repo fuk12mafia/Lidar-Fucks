@@ -306,10 +306,13 @@ test('serves the installable PWA shell', async () => {
     fetch(`${baseUrl}/sw.js`),
   ]);
   assert.equal(page.status, 200);
-  assert.match(await page.text(), /WTF TOWED/);
+  const pageHtml = await page.text();
+  assert.match(pageHtml, /WTF TOWED/);
+  assert.match(pageHtml, /id="check-claim-status"/);
   assert.equal(manifest.status, 200);
   assert.equal(worker.status, 200);
   assert.match(await manifest.text(), /"display": "standalone"/);
+  assert.match(await worker.text(), /wtf-towed-shell-v2/);
 });
 
 test('login creates an opaque session and inventory reads stay company-scoped', async () => {
@@ -775,6 +778,7 @@ test('recovery readiness requires evidence and balance before release authorizat
   const claimId = 'ea100000-0000-4000-8000-000000000001';
   const passwordHash = await hashPassword('correct horse battery staple');
   let savedReadiness;
+  let readinessNotification = false;
   let claimStatus = 'submitted';
   const pool = {
     async query(sql) {
@@ -821,6 +825,7 @@ test('recovery readiness requires evidence and balance before release authorizat
               rows: [{
                 id: claimId,
                 reference_number: 'CLM-0123456789',
+                status: claimStatus,
                 ownership_evidence_verified: values[0],
                 balance_confirmed: values[1],
                 release_authorized: values[2],
@@ -829,6 +834,11 @@ test('recovery readiness requires evidence and balance before release authorizat
             };
           }
           if (sql.includes('INSERT INTO audit_log')) return { rows: [] };
+          if (sql.includes('INSERT INTO recovery_claim_notifications')) {
+            readinessNotification = true;
+            assert.equal(values[0], claimId);
+            return { rows: [] };
+          }
           throw new Error(`Unexpected transactional SQL in recovery readiness test: ${sql}`);
         },
         release() {},
@@ -890,6 +900,7 @@ test('recovery readiness requires evidence and balance before release authorizat
     assert.equal(savedReadiness[1], true);
     assert.equal(savedReadiness[2], true);
     assert.equal((await verified.json()).claim.release_authorized, true);
+    assert.equal(readinessNotification, true);
   } finally {
     await new Promise((resolve) => readinessServer.close(resolve));
   }
@@ -1048,6 +1059,64 @@ test('public recovery claims require an active tracking number and ownership att
     assert.equal(insertedClaim[2], companyId);
   } finally {
     await new Promise((resolve) => claimServer.close(resolve));
+  }
+});
+
+test('claimants can check only their own recovery status without vehicle details', async () => {
+  const lookupQuery = {
+    reference_number: 'CLM-0123456789',
+    status: 'approved',
+    created_at: new Date('2026-12-10T00:00:00Z'),
+    reviewed_at: new Date('2026-12-11T00:00:00Z'),
+    ownership_evidence_verified: true,
+    balance_confirmed: true,
+    release_authorized: true,
+    release_balance_cents: 25000,
+    release_status: 'ready_for_pickup',
+    company_status: 'approved',
+    payment_status: 'none',
+  };
+  let sqlText;
+  const pool = {
+    async query(sql, values) {
+      sqlText = sql;
+      assert.equal(values[0], 'CLM-0123456789');
+      return values[1] === 'claimant@example.com' ? { rows: [lookupQuery] } : { rows: [] };
+    },
+  };
+  const statusServer = createServer(createApp({
+    pool,
+    sessionSecret: 's'.repeat(32),
+    stripe: {},
+    stripeWebhookSecret: 'whsec_status',
+    appBaseUrl: 'https://wtftowed.example',
+  }));
+  await new Promise((resolve) => statusServer.listen(0, '127.0.0.1', resolve));
+  const statusUrl = `http://127.0.0.1:${statusServer.address().port}/api/recovery-claims/CLM-0123456789/status`;
+  try {
+    const response = await fetch(statusUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'Claimant@example.com' }),
+    });
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.equal(body.claim.status, 'approved');
+    assert.equal(body.claim.paymentAvailable, true);
+    assert.equal(body.claim.paymentStatus, 'none');
+    assert.equal('release_balance_cents' in body.claim, false);
+    assert.equal('tracking_number' in body.claim, false);
+    assert.match(sqlText, /c\.claimant_email = \$2/);
+
+    const mismatchedEmail = await fetch(statusUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'other@example.com' }),
+    });
+    assert.equal(mismatchedEmail.status, 404);
+    assert.equal((await mismatchedEmail.json()).error, 'Recovery claim not found.');
+  } finally {
+    await new Promise((resolve) => statusServer.close(resolve));
   }
 });
 

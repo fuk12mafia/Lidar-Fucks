@@ -134,6 +134,40 @@ test('checkout completion does not activate a paid plan before subscription conf
   assert.doesNotMatch(update.sql, /membership_tier\s*=/);
 });
 
+test('recovery checkout marks only an eligible paid claim as paid', async () => {
+  const pool = createPool();
+  const result = await processStripeWebhook({
+    pool,
+    event: {
+      id: 'evt_recovery_paid',
+      type: 'checkout.session.completed',
+      data: {
+        object: {
+          id: 'cs_recovery_123',
+          mode: 'payment',
+          payment_status: 'paid',
+          payment_intent: 'pi_recovery_123',
+          amount_total: 25000,
+          metadata: {
+            payment_kind: 'recovery_payment',
+            payment_id: 'f1100000-0000-4000-8000-000000000001',
+            claim_id: 'e1100000-0000-4000-8000-000000000001',
+            tow_event_id: 'd1100000-0000-4000-8000-000000000001',
+            company_id: 'c1100000-0000-4000-8000-000000000001',
+          },
+        },
+      },
+    },
+    stripePriceIds: { professional: 'price_pro' },
+  });
+  assert.deepEqual(result, { duplicate: false });
+  const update = pool.statements.find(({ sql }) => sql.includes('UPDATE recovery_payments p'));
+  assert.ok(update);
+  assert.equal(update.values[6], 25000);
+  assert.match(update.sql, /release_authorized = true/);
+  assert.ok(pool.statements.some(({ sql }) => sql.includes('recovery_payment.paid')));
+});
+
 test('verifies Stripe webhook signatures against the original request body', async () => {
   const secret = 'whsec_billing_test';
   const stripe = new Stripe('sk_test_billing_signature');

@@ -27,6 +27,58 @@ export async function processStripeWebhook({ pool, event, stripePriceIds }) {
     }
 
     const object = event.data.object;
+    if (event.type === 'checkout.session.completed'
+      && object.mode === 'payment'
+      && object.metadata?.payment_kind === 'recovery_payment'
+      && object.payment_status === 'paid') {
+      const claimId = companyIdSchema.safeParse(object.metadata.claim_id);
+      const towId = companyIdSchema.safeParse(object.metadata.tow_event_id);
+      const companyId = companyIdSchema.safeParse(object.metadata.company_id);
+      const paymentId = companyIdSchema.safeParse(object.metadata.payment_id);
+      if (claimId.success && towId.success && companyId.success && paymentId.success
+        && Number.isInteger(object.amount_total) && object.amount_total > 0) {
+        const payment = await client.query(
+          `UPDATE recovery_payments p SET
+             status = 'paid',
+             stripe_session_id = COALESCE(p.stripe_session_id, $4),
+             stripe_payment_intent_id = CASE WHEN $5::text IS NULL
+               THEN p.stripe_payment_intent_id ELSE $5::text END,
+             paid_at = COALESCE(p.paid_at, now())
+           WHERE p.id = $1 AND p.claim_id = $2 AND p.tow_event_id = $3
+             AND p.company_id = $6 AND p.amount_cents = $7
+             AND EXISTS (
+               SELECT 1 FROM recovery_claims c
+               WHERE c.id = p.claim_id AND c.tow_event_id = p.tow_event_id
+                 AND c.company_id = p.company_id AND c.status = 'approved'
+                 AND c.ownership_evidence_verified = true
+                 AND c.balance_confirmed = true
+                 AND c.release_authorized = true
+                 AND c.release_balance_cents = p.amount_cents
+             )
+           RETURNING p.id`,
+          [
+            paymentId.data,
+            claimId.data,
+            towId.data,
+            referenceId(object) ?? null,
+            referenceId(object.payment_intent),
+            companyId.data,
+            object.amount_total,
+          ],
+        );
+        if (!payment.rowCount) throw new Error('Stripe recovery payment does not match an eligible claim.');
+        await client.query(
+          `INSERT INTO audit_log (company_id, action, entity_type, entity_id, details)
+           VALUES ($1, 'recovery_payment.paid', 'recovery_claim', $2, $3)`,
+          [
+            companyId.data,
+            claimId.data,
+            JSON.stringify({ paymentId: paymentId.data, amountCents: object.amount_total }),
+          ],
+        );
+      }
+    }
+
     if (event.type === 'checkout.session.completed' && object.mode === 'subscription') {
       const companyId = companyIdSchema.safeParse(object.metadata?.company_id);
       const planKey = object.metadata?.plan_key;

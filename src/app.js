@@ -697,6 +697,121 @@ export function createApp({
     }
   });
 
+  app.post('/api/recovery-claims/:reference/payment', claimLimiter, async (req, res, next) => {
+    if (!billingConfigured || !stripe) {
+      return res.status(503).json({ error: 'Recovery payments are not configured in this environment.' });
+    }
+    const reference = z.string().regex(/^CLM-[A-F0-9]{10}$/).safeParse(req.params.reference);
+    if (!reference.success) return sendValidationError(res, 'Enter a valid claim reference.');
+    const parsed = validate(z.object({ email: emailSchema }), req.body);
+    if (parsed.error) return sendValidationError(res, parsed.error);
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const claim = await client.query(
+        `SELECT c.id, c.tow_event_id, c.company_id, c.claimant_email,
+                c.status, c.ownership_evidence_verified, c.balance_confirmed,
+                c.release_authorized, c.release_balance_cents,
+                t.tracking_number, t.release_status,
+                co.status AS company_status
+         FROM recovery_claims c
+         JOIN tow_events t ON t.id = c.tow_event_id
+         JOIN companies co ON co.id = c.company_id
+         WHERE c.reference_number = $1
+         FOR UPDATE OF c`,
+        [reference.data],
+      );
+      const found = claim.rows[0];
+      if (!found || found.claimant_email !== parsed.data.email) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ error: 'Recovery claim not found.' });
+      }
+      if (found.company_status !== 'approved' || found.release_status === 'released') {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ error: 'This vehicle or company is no longer eligible for recovery payment.' });
+      }
+      if (found.status !== 'approved'
+        || !found.ownership_evidence_verified
+        || !found.balance_confirmed
+        || !found.release_authorized
+        || !found.release_balance_cents) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ error: 'The claim is not ready for payment.' });
+      }
+      const existing = await client.query(
+        `SELECT status, stripe_session_id FROM recovery_payments WHERE claim_id = $1 FOR UPDATE`,
+        [found.id],
+      );
+      if (existing.rows[0]?.status === 'paid') {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ error: 'This claim is already paid.' });
+      }
+      if (existing.rows[0]?.status === 'pending' && existing.rows[0].stripe_session_id) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ error: 'A payment session already exists. Complete it or wait for it to expire.' });
+      }
+      let payment;
+      if (existing.rows[0]) {
+        payment = await client.query(
+          `UPDATE recovery_payments SET amount_cents = $2, status = 'pending', stripe_session_id = NULL,
+             stripe_payment_intent_id = NULL, paid_at = NULL
+           WHERE claim_id = $1 RETURNING id`,
+          [found.id, found.release_balance_cents],
+        );
+      } else {
+        payment = await client.query(
+          `INSERT INTO recovery_payments
+             (claim_id, tow_event_id, company_id, amount_cents)
+           VALUES ($1, $2, $3, $4) RETURNING id`,
+          [found.id, found.tow_event_id, found.company_id, found.release_balance_cents],
+        );
+      }
+      const paymentId = payment.rows[0].id;
+      const checkout = await stripe.checkout.sessions.create({
+        mode: 'payment',
+        customer_email: found.claimant_email,
+        client_reference_id: found.id,
+        line_items: [{
+          quantity: 1,
+          price_data: {
+            currency: 'usd',
+            unit_amount: found.release_balance_cents,
+            product_data: {
+              name: `WTF Towed vehicle recovery - ${found.tracking_number}`,
+              description: `Recovery claim ${reference.data}`,
+            },
+          },
+        }],
+        metadata: {
+          payment_kind: 'recovery_payment',
+          payment_id: paymentId,
+          claim_id: found.id,
+          tow_event_id: found.tow_event_id,
+          company_id: found.company_id,
+        },
+        success_url: new URL(`/?recovery=success&claim=${encodeURIComponent(reference.data)}`, appBaseUrl).toString(),
+        cancel_url: new URL(`/?recovery=cancelled&claim=${encodeURIComponent(reference.data)}`, appBaseUrl).toString(),
+      }, { idempotencyKey: `wtf-recovery-${paymentId}` });
+      if (!checkout.url) throw new Error('Stripe did not return a recovery checkout link.');
+      await client.query(
+        `UPDATE recovery_payments SET stripe_session_id = $2 WHERE id = $1`,
+        [paymentId, checkout.id],
+      );
+      await client.query(
+        `INSERT INTO audit_log (company_id, action, entity_type, entity_id, details)
+         VALUES ($1, 'recovery_payment.checkout_started', 'recovery_claim', $2, $3)`,
+        [found.company_id, found.id, JSON.stringify({ paymentId, claimReference: reference.data })],
+      );
+      await client.query('COMMIT');
+      res.json({ url: checkout.url });
+    } catch (error) {
+      await client.query('ROLLBACK');
+      next(error);
+    } finally {
+      client.release();
+    }
+  });
+
   app.get('/api/coverage', async (_req, res, next) => {
     try {
       const { rows } = await pool.query(
@@ -1150,6 +1265,7 @@ export function createApp({
                 c.ownership_evidence_verified, c.ownership_evidence_verified_at,
                 c.balance_confirmed, c.balance_confirmed_at,
                 c.release_authorized, c.release_authorized_at,
+                c.release_balance_cents,
                 c.readiness_review_note,
                 t.tracking_number, t.make, t.model, t.license_plate, t.registration_state
          FROM recovery_claims c JOIN tow_events t ON t.id = c.tow_event_id
@@ -1196,6 +1312,7 @@ export function createApp({
       ownershipEvidenceVerified: z.boolean(),
       balanceConfirmed: z.boolean(),
       releaseAuthorized: z.boolean(),
+      releaseBalanceCents: z.coerce.number().int().min(1).max(100000000).optional(),
       reviewNote: z.string().trim().min(3).max(1000),
     }).refine((value) => !value.releaseAuthorized
       || (value.ownershipEvidenceVerified && value.balanceConfirmed), {
@@ -1209,7 +1326,8 @@ export function createApp({
     try {
       await client.query('BEGIN');
       const current = await client.query(
-        `SELECT id, status, ownership_evidence_verified, balance_confirmed, release_authorized
+        `SELECT id, status, ownership_evidence_verified, balance_confirmed, release_authorized,
+                release_balance_cents
          FROM recovery_claims
          WHERE id = $1 AND company_id = $2
          FOR UPDATE`,
@@ -1223,6 +1341,12 @@ export function createApp({
         await client.query('ROLLBACK');
         return res.status(409).json({ error: 'The recovery claim must be approved before release can be authorized.' });
       }
+      if (parsed.data.balanceConfirmed
+        && parsed.data.releaseBalanceCents === undefined
+        && !current.rows[0].release_balance_cents) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ error: 'A positive release balance is required before confirming payment readiness.' });
+      }
       const { rows } = await client.query(
         `UPDATE recovery_claims SET
            ownership_evidence_verified = $1,
@@ -1234,10 +1358,12 @@ export function createApp({
            release_authorized = $3,
            release_authorized_at = CASE WHEN $3 THEN COALESCE(release_authorized_at, now()) ELSE NULL END,
            release_authorized_by = CASE WHEN $3 THEN COALESCE(release_authorized_by, $6) ELSE NULL END,
+           release_balance_cents = CASE WHEN $8::integer IS NULL
+             THEN release_balance_cents ELSE $8::integer END,
            readiness_review_note = $4
          WHERE id = $5 AND company_id = $7
          RETURNING id, reference_number, ownership_evidence_verified, balance_confirmed,
-                   release_authorized, readiness_review_note`,
+                   release_authorized, release_balance_cents, readiness_review_note`,
         [
           parsed.data.ownershipEvidenceVerified,
           parsed.data.balanceConfirmed,
@@ -1246,6 +1372,7 @@ export function createApp({
           claimId.data,
           req.user.id,
           req.user.company_id,
+          parsed.data.releaseBalanceCents ?? null,
         ],
       );
       await client.query(

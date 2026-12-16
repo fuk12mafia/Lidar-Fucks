@@ -128,6 +128,19 @@ function showRecoveryClaim(trackingNumber) {
   openDialog($('#auth-dialog'));
 }
 
+function showRecoveryPayment(claimReference, claimantEmail) {
+  $('#auth-content').innerHTML = `
+    <p class="eyebrow">SECURE VEHICLE RECOVERY PAYMENT</p>
+    <h2>Pay the confirmed balance.</h2>
+    <p class="muted">Payment is available only after company approval and completion of the readiness checklist. Successful payment does not automatically release the vehicle.</p>
+    <form class="stack-form" data-form="recovery-payment">
+      <label>Claim reference<input name="claimReference" value="${escapeHtml(claimReference)}" readonly></label>
+      <label>Claimant email<input name="email" type="email" value="${escapeHtml(claimantEmail)}" autocomplete="email" required></label>
+      <button class="button button-orange" type="submit">Continue to secure payment</button>
+    </form>`;
+  openDialog($('#auth-dialog'));
+}
+
 function formatStatus(status) {
   return ({
     awaiting_payment: 'Contact company for release balance',
@@ -338,6 +351,7 @@ function companyPortalHtml(company, facilities, inventoryPage, billing, members,
           ${claim.evidence_reference ? `<p>Evidence reference: ${escapeHtml(claim.evidence_reference)}</p>` : ''}
           ${claim.review_note ? `<p>Review: ${escapeHtml(claim.review_note)}</p>` : ''}
           ${claim.readiness_review_note ? `<p>Readiness: ${escapeHtml(claim.readiness_review_note)}</p>` : ''}
+          ${claim.release_balance_cents ? `<p>Confirmed balance: $${(claim.release_balance_cents / 100).toFixed(2)}</p>` : ''}
           <div class="readiness-checklist"><span class="${claim.ownership_evidence_verified ? 'complete' : ''}">Ownership evidence ${claim.ownership_evidence_verified ? 'verified' : 'not verified'}</span><span class="${claim.balance_confirmed ? 'complete' : ''}">Balance ${claim.balance_confirmed ? 'confirmed' : 'not confirmed'}</span><span class="${claim.release_authorized ? 'complete' : ''}">Release ${claim.release_authorized ? 'authorized' : 'not authorized'}</span></div>
         </div>
         <div class="claim-actions"><span class="status-chip">${escapeHtml(claim.status.replaceAll('_', ' '))}</span>
@@ -634,6 +648,16 @@ document.addEventListener('click', async (event) => {
     if (readinessReview) {
       const ownershipEvidenceVerified = window.confirm('Confirm that ownership evidence was verified by the towing company?');
       const balanceConfirmed = window.confirm('Confirm that the release balance was verified? This does not process a payment.');
+      let releaseBalanceCents;
+      if (balanceConfirmed) {
+        const balanceInput = window.prompt('Confirmed release balance in USD:', '');
+        const balanceAmount = Number(balanceInput);
+        if (!Number.isFinite(balanceAmount) || balanceAmount <= 0) {
+          toast('A positive release balance in USD is required.', true);
+          return;
+        }
+        releaseBalanceCents = Math.round(balanceAmount * 100);
+      }
       const releaseAuthorized = ownershipEvidenceVerified && balanceConfirmed
         ? window.confirm('Authorize release? This confirms readiness only and must still be followed by company procedures.')
         : false;
@@ -645,7 +669,7 @@ document.addEventListener('click', async (event) => {
       try {
         await api(`/api/company/recovery-claims/${readinessReview.dataset.readiness}/readiness`, {
           method: 'PATCH',
-          body: JSON.stringify({ ownershipEvidenceVerified, balanceConfirmed, releaseAuthorized, reviewNote }),
+          body: JSON.stringify({ ownershipEvidenceVerified, balanceConfirmed, releaseAuthorized, releaseBalanceCents, reviewNote }),
         });
         await openPortal();
         toast('Recovery readiness checklist updated.');
@@ -839,6 +863,14 @@ document.addEventListener('submit', async (event) => {
       const result = await api('/api/recovery-claims', { method: 'POST', body: JSON.stringify(values) });
       closeDialog($('#auth-dialog'));
       toast(`Claim ${result.claim.referenceNumber} submitted for towing-company review.`);
+      showRecoveryPayment(result.claim.referenceNumber, values.email);
+    } else if (formType === 'recovery-payment') {
+      const result = await api(`/api/recovery-claims/${encodeURIComponent(values.claimReference)}/payment`, {
+        method: 'POST',
+        body: JSON.stringify({ email: values.email }),
+      });
+      closeDialog($('#auth-dialog'));
+      if (result.url) window.location.assign(result.url);
     } else if (formType === 'facility') {
       await api('/api/company/facilities', { method: 'POST', body: JSON.stringify(values) });
       toast('Storage facility saved.');

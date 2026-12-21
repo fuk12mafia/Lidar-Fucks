@@ -118,7 +118,7 @@ if (typeof L === 'undefined') {
 } else {
   const map = L.map(mapElement, {
     minZoom: 6,
-    maxZoom: 17,
+    maxZoom: 19,
     maxBounds: stateBounds,
     maxBoundsViscosity: 0.85,
     zoomControl: false,
@@ -151,7 +151,7 @@ if (typeof L === 'undefined') {
     const layer = L.tileLayer('', {
       pane: 'terrainPane',
       minZoom: 6,
-      maxZoom: 17,
+      maxZoom: 19,
       tileSize: 256,
       opacity: Number(opacityInput.value) / 100,
       updateWhenIdle: true,

@@ -128,10 +128,16 @@ if (typeof L === 'undefined') {
   L.control.zoom({ position: 'topright' }).addTo(map);
   L.control.scale({ imperial: false, position: 'bottomright' }).addTo(map);
 
+  const currentImageryUrl = 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
+  const currentImageryAttribution = 'Imagery &copy; Esri, Vantor, Earthstar Geographics, and the GIS User Community';
   const streetLayer = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
     maxZoom: 19,
     attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
   }).addTo(map);
+  const satelliteLayer = L.tileLayer(currentImageryUrl, {
+    maxZoom: 19,
+    attribution: currentImageryAttribution
+  });
 
   const halfWorld = 20037508.342789244;
   const terrainPane = map.createPane('terrainPane');
@@ -179,7 +185,7 @@ if (typeof L === 'undefined') {
     terrainLayers.set(style.name, layer);
     mapStyles.set(style.name, L.layerGroup([streetLayer, layer]));
   });
-  const mapStyleChoices = { 'Street map': streetLayer };
+  const mapStyleChoices = { 'Street map': streetLayer, 'Satellite imagery': satelliteLayer };
   mapStyles.forEach((layerGroup, name) => { mapStyleChoices[name] = layerGroup; });
   const mapStyleNames = new Map([...mapStyles].map(([name, layer]) => [layer, name]));
   let loadedTerrain = false;
@@ -202,6 +208,9 @@ if (typeof L === 'undefined') {
     if (styleName) {
       statusElement.textContent = `USGS 3DEP ${styleName.toLowerCase()} selected`;
       mapCaption.textContent = `USGS 3DEP · ${styleName.toUpperCase()}`;
+    } else if (event.layer === satelliteLayer) {
+      statusElement.textContent = 'Satellite imagery selected';
+      mapCaption.textContent = 'ESRI WORLD IMAGERY · SATELLITE';
     } else {
       statusElement.textContent = 'Street map selected';
       mapCaption.textContent = 'OPENSTREETMAP BASEMAP';
@@ -240,7 +249,6 @@ if (typeof L === 'undefined') {
     ['5844', '2014-12-30']
   ]);
   const archivedReleaseIds = [...waybackReleases.keys()].reverse();
-  const currentImageryUrl = 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
   const waybackImageryUrl = 'https://wayback.maptiles.arcgis.com/arcgis/rest/services/World_Imagery/MapServer/tile/{release}/{z}/{y}/{x}';
   let imageryLayer;
   function createImageryLayer() {
@@ -249,7 +257,7 @@ if (typeof L === 'undefined') {
     const url = isCurrent ? currentImageryUrl : waybackImageryUrl.replace('{release}', release);
     const date = waybackReleases.get(release);
     const attribution = isCurrent
-      ? 'Imagery &copy; Esri, Vantor, Earthstar Geographics, and the GIS User Community'
+      ? currentImageryAttribution
       : `Imagery &copy; <a href="https://livingatlas.arcgis.com/wayback/" target="_blank" rel="noreferrer">Esri World Imagery Wayback</a> · Release ${date}`;
     return L.tileLayer(url, {
       pane: 'comparePane',

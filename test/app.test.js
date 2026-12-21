@@ -113,6 +113,53 @@ test('keeps company inventory behind authentication', async () => {
   assert.equal(response.status, 401);
 });
 
+test('company registration commits with a UUID-typed company audit reference', async () => {
+  const companyId = 'c1100000-0000-4000-8000-000000000001';
+  const ownerId = 'd1100000-0000-4000-8000-000000000001';
+  let auditStatement;
+  const pool = {
+    async connect() {
+      return {
+        async query(sql) {
+          if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rows: [] };
+          if (sql.includes('INSERT INTO companies')) return { rows: [{ id: companyId }] };
+          if (sql.includes('INSERT INTO users')) return { rows: [{ id: ownerId }] };
+          if (sql.includes('INSERT INTO service_areas')) return { rows: [] };
+          if (sql.includes('INSERT INTO audit_log')) {
+            auditStatement = sql;
+            return { rows: [] };
+          }
+          throw new Error(`Unexpected SQL in company registration test: ${sql}`);
+        },
+        release() {},
+      };
+    },
+  };
+  const registrationServer = createServer(createApp({ pool, sessionSecret: 'r'.repeat(32) }));
+  await new Promise((resolve) => registrationServer.listen(0, '127.0.0.1', resolve));
+  try {
+    const response = await fetch(`http://127.0.0.1:${registrationServer.address().port}/api/auth/register-company`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        legalName: 'Test Towing Company',
+        phone: '803-555-0100',
+        contactEmail: 'contact@example.test',
+        fullName: 'Test Owner',
+        email: 'owner@example.test',
+        password: 'a unique test password',
+        state: 'SC',
+        counties: ['Lexington', 'Richland'],
+      }),
+    });
+    assert.equal(response.status, 201);
+    assert.match((await response.json()).message, /Registration received/);
+    assert.match(auditStatement, /\(\$2::uuid\)::text/);
+  } finally {
+    await new Promise((resolve) => registrationServer.close(resolve));
+  }
+});
+
 test('suspended companies cannot create a new sign-in session', async () => {
   const sessionSecret = 'b'.repeat(32);
   const userId = 'd7100000-0000-4000-8000-000000000001';

@@ -248,7 +248,7 @@ export function createApp({
       }
       await client.query(
         `INSERT INTO audit_log (actor_id, company_id, action, entity_type, entity_id)
-         VALUES ($1, $2, 'company.registered', 'company', $2::text)`,
+         VALUES ($1, $2, 'company.registered', 'company', ($2::uuid)::text)`,
         [ownerResult.rows[0].id, companyId],
       );
       await client.query('COMMIT');

@@ -87,6 +87,8 @@ const terrainFlyoverResult = document.querySelector('#terrain-flyover-result');
 const terrainFlyoverMeta = document.querySelector('#terrain-flyover-meta');
 const terrainFlyoverRotation = document.querySelector('#terrain-flyover-rotation');
 const terrainFlyoverRotationValue = document.querySelector('#terrain-flyover-rotation-value');
+const terrainFlyoverExaggeration = document.querySelector('#terrain-flyover-exaggeration');
+const terrainFlyoverExaggerationValue = document.querySelector('#terrain-flyover-exaggeration-value');
 const terrainFlyoverOrbit = document.querySelector('#terrain-flyover-orbit');
 const terrainFlyoverDownload = document.querySelector('#terrain-flyover-download');
 const terrainFlyoverCsv = document.querySelector('#terrain-flyover-csv');
@@ -969,6 +971,7 @@ if (typeof L === 'undefined') {
     terrainFlyoverOrbit.disabled = true;
     terrainFlyoverDownload.disabled = true;
     terrainFlyoverCsv.disabled = true;
+    terrainFlyoverExaggeration.disabled = true;
     terrainFlyoverPanel.hidden = !isFindingTerrainFlyover;
   }
   function deactivateTerrainFlyover() {
@@ -1098,6 +1101,7 @@ if (typeof L === 'undefined') {
     terrainFlyoverOrbit.disabled = true;
     terrainFlyoverDownload.disabled = true;
     terrainFlyoverCsv.disabled = true;
+    terrainFlyoverExaggeration.disabled = true;
     if (terrainFlyoverMarker) map.removeLayer(terrainFlyoverMarker);
     terrainFlyoverMarker = undefined;
     lastTerrainFlyover = undefined;
@@ -1167,7 +1171,12 @@ if (typeof L === 'undefined') {
       const minimum = Math.min(...available);
       const maximum = Math.max(...available);
       const reliefMeters = maximum - minimum;
-      const verticalExaggeration = Math.max(3, Math.min(30, 18 / Math.max(reliefMeters / cellSpacingMeters, 0.6)));
+      const verticalExaggeration = Math.round(
+        Math.max(3, Math.min(30, 18 / Math.max(reliefMeters / cellSpacingMeters, 0.6))) * 2
+      ) / 2;
+      terrainFlyoverExaggeration.value = String(verticalExaggeration);
+      terrainFlyoverExaggerationValue.value = `${verticalExaggeration.toFixed(1)}×`;
+      terrainFlyoverExaggerationValue.textContent = `${verticalExaggeration.toFixed(1)}×`;
       lastTerrainFlyover = {
         elevations,
         gridSize: terrainFlyoverGridSize,
@@ -1185,6 +1194,7 @@ if (typeof L === 'undefined') {
       terrainFlyoverOrbit.disabled = false;
       terrainFlyoverDownload.disabled = false;
       terrainFlyoverCsv.disabled = false;
+      terrainFlyoverExaggeration.disabled = false;
       terrainFlyoverMarker = L.circleMarker([latitude, longitude], {
         pane: 'terrainFlyoverPane',
         radius: 7,
@@ -1340,6 +1350,16 @@ if (typeof L === 'undefined') {
     terrainFlyoverRotationValue.value = `${terrainFlyoverRotation.value}°`;
     terrainFlyoverRotationValue.textContent = `${terrainFlyoverRotation.value}°`;
     drawTerrainFlyover();
+  });
+  terrainFlyoverExaggeration.addEventListener('input', () => {
+    if (!lastTerrainFlyover) return;
+    lastTerrainFlyover.verticalExaggeration = Number(terrainFlyoverExaggeration.value);
+    terrainFlyoverExaggerationValue.value = `${lastTerrainFlyover.verticalExaggeration.toFixed(1)}×`;
+    terrainFlyoverExaggerationValue.textContent = `${lastTerrainFlyover.verticalExaggeration.toFixed(1)}×`;
+    drawTerrainFlyover();
+    const { latitude, longitude, minimum, maximum, verticalExaggeration } = lastTerrainFlyover;
+    terrainFlyoverMeta.textContent = `${latitude.toFixed(5)}° N, ${Math.abs(longitude).toFixed(5)}° W · range ${Math.round(minimum * 3.28084)}–${Math.round(maximum * 3.28084)} ft · approx. 1.5 km footprint · vertical relief exaggerated ${verticalExaggeration.toFixed(1)}×`;
+    terrainFlyoverCanvas.setAttribute('aria-label', `Isometric model of South Carolina terrain near ${latitude.toFixed(4)} degrees north, ${Math.abs(longitude).toFixed(4)} degrees west. Elevation ranges from ${Math.round(minimum * 3.28084)} to ${Math.round(maximum * 3.28084)} feet; vertical relief exaggerated ${verticalExaggeration.toFixed(1)} times.`);
   });
   window.addEventListener('resize', () => {
     if (lastTerrainFlyover) window.requestAnimationFrame(drawTerrainFlyover);
